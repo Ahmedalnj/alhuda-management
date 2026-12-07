@@ -1,36 +1,51 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Alhuda Management
 
-## Getting Started
+Arabic-first business management system based on the Alhuda workbook. Built with Next.js App Router, Supabase Auth/Postgres, and Vercel-ready deployment settings.
 
-First, run the development server:
+## Included modules
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+- **Dashboard:** cash and bank balances, liquidity, collected revenue, expenses, profit, margin, upcoming bookings, and asset return.
+- **Bookings:** customer and event details, booking value, deposit, payment methods, costs, status, remaining balance, and calculated profit.
+- **Expenses:** dated general expenses with categories, payment source, notes, and optional booking link.
+- **Assets:** quantity, unit cost, payment source, status, rental count, total revenue, and ROI.
+- **Transfers:** cash/bank movements, owner withdrawals, and capital injections.
+- **Monthly reports:** 12-month revenue and expense chart, profit table, and CSV download.
+- **Workspace settings:** opening cash and bank balances.
+
+## Local setup
+
+Requirements: Node.js 20.9 or newer and npm.
+
+1. Create a Supabase project.
+2. In that project's **SQL Editor**, run [`supabase/migrations/001_initial_schema.sql`](supabase/migrations/001_initial_schema.sql). This creates the tables, workspace bootstrap trigger, indexes, and row-level security policies.
+3. Copy `.env.example` to `.env.local` and set the Supabase project URL and **publishable** key. These two values are safe for browser use because every exposed table is protected by RLS. Do not use or add a `service_role`/secret key to this app.
+4. In Supabase Auth settings, set the site URL to your local app (`http://localhost:3000`) and configure email confirmation/redirect URLs for local development. For deployment, add the Vercel domain as a redirect URL.
+5. Install dependencies and start the app:
+
+   ```bash
+   npm install
+   npm run dev
+   ```
+
+6. Open `http://localhost:3000`, create the first account, and confirm the email if confirmation is enabled. A workspace and zeroed opening balances are created automatically. Set the actual opening balances in **Settings**.
+
+## Deploy to Vercel
+
+Import this project folder into a GitHub repository, then import that repository in Vercel. Add `NEXT_PUBLIC_SUPABASE_URL` and `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` to the Vercel project's environment variables for Preview and Production, then deploy. Set Supabase Auth's Site URL and redirect URL to the deployed domain. The app uses Vercel's native Next.js build and runtime; no custom server is needed.
+
+## Data and accounting behavior
+
+- A completed booking is assumed paid in full. Other non-cancelled statuses count the deposit as collected; cancelled bookings count as zero revenue.
+- Cash and bank are tracked separately from profit. Assets and transfers affect liquidity but are excluded from profit.
+- Dashboard expenses are general expenses plus the transport, printing, and additional costs entered on bookings.
+- The monthly report assigns booking revenue and booking costs to the event month. General expenses are assigned to their recorded expense date.
+- Amounts are stored as numeric values in LYD. RLS scopes all records to a workspace membership; the app never uses an admin/service key.
+
+## Project structure
+
+```text
+src/app/                 UI, authentication, responsive dashboard and records screens
+src/lib/calculations.ts  Workbook-derived financial and monthly calculations
+src/lib/supabase/        Browser, server and session-refresh clients
+supabase/migrations/     Database schema, tenant access rules and account bootstrap
 ```
-
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
