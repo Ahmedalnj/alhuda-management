@@ -2,20 +2,22 @@
 
 import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Activity, ArrowDownLeft, ArrowLeft, ArrowRightLeft, Boxes, BriefcaseBusiness,
+  Activity, ArrowDownLeft, ArrowLeft, ArrowRightLeft, BookOpen, Boxes, BriefcaseBusiness,
   CalendarDays, Check, ChevronDown, CircleDollarSign, Clock3, CreditCard, Download, FileChartColumnIncreasing,
-  LayoutDashboard, LoaderCircle, LogOut, Plus, Search, Settings2, ShoppingBag, SlidersHorizontal,
-  Sparkles, TrendingUp, Wallet, X,
+  Eye, LayoutDashboard, LoaderCircle, LogOut, Plus, Search, Settings2, ShoppingBag, SlidersHorizontal,
+  Megaphone, Sparkles, TrendingUp, UserRound, Users, Wallet, X,
 } from "lucide-react";
 import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer,
   Tooltip, XAxis, YAxis,
 } from "recharts";
-import { assetCategories, expenseTypes, transferTypes, type Asset, type Booking, type Expense, type Settings, type Transfer } from "@/lib/types";
-import { assetCost, bookingCollected, currency, formatDate, monthlySeries, number, summarize } from "@/lib/calculations";
+import { assetCategories, expenseTypes, transferTypes, type Account, type AdCampaign, type Asset, type Booking, type BookingPayment, type Employee, type EmployeeAdvance, type Expense, type JournalEntry, type JournalLine, type PayrollPayment, type PayrollRun, type Settings, type Transfer } from "@/lib/types";
+import { assetCost, bookingCollected, bookingCost, currency, formatDate, monthlySeries, number, summarize } from "@/lib/calculations";
 import { createClient } from "@/lib/supabase/client";
+import { postAssetJournal, postBookingCostJournal, postBookingRevenueJournal, postExpenseJournal, postTransferJournal, reverseSourceJournal } from "@/lib/accounting";
+import { AccountingPage, AdsPage, BookingDetailsDialog, CustomersPage, EmployeesPage } from "@/app/operations-pages";
 
-type ModuleKey = "dashboard" | "bookings" | "expenses" | "assets" | "transfers" | "reports" | "settings";
+type ModuleKey = "dashboard" | "bookings" | "customers" | "ads" | "employees" | "expenses" | "assets" | "transfers" | "accounting" | "reports" | "settings";
 type FieldType = "text" | "date" | "number" | "select" | "textarea";
 type FieldSpec = { key: string; label: string; type: FieldType; required?: boolean; options?: readonly string[] | string[]; min?: number; step?: number };
 type RecordRow = Booking | Expense | Asset | Transfer;
@@ -23,14 +25,18 @@ type RecordRow = Booking | Expense | Asset | Transfer;
 const navigation: { key: ModuleKey; title: string; subtitle: string; icon: typeof LayoutDashboard }[] = [
   { key: "dashboard", title: "نظرة عامة", subtitle: "Dashboard", icon: LayoutDashboard },
   { key: "bookings", title: "الحجوزات", subtitle: "Bookings", icon: CalendarDays },
+  { key: "customers", title: "الزبائن", subtitle: "Customers", icon: UserRound },
+  { key: "ads", title: "الإعلانات الممولة", subtitle: "Campaigns", icon: Megaphone },
+  { key: "employees", title: "الموظفون", subtitle: "Employees", icon: Users },
   { key: "expenses", title: "المصاريف", subtitle: "Expenses", icon: CreditCard },
   { key: "assets", title: "الأصول", subtitle: "Assets", icon: Boxes },
   { key: "transfers", title: "التحويلات", subtitle: "Transfers", icon: ArrowRightLeft },
+  { key: "accounting", title: "المحاسبة", subtitle: "Accounting", icon: BookOpen },
   { key: "reports", title: "التقارير", subtitle: "Reports", icon: FileChartColumnIncreasing },
 ];
 const tableFor = { bookings: "bookings", expenses: "expenses", assets: "assets", transfers: "transfers" } as const;
 const prettyModule: Record<ModuleKey, string> = {
-  dashboard: "نظرة عامة", bookings: "الحجوزات", expenses: "المصاريف", assets: "الأصول", transfers: "التحويلات", reports: "التقارير", settings: "الإعدادات",
+  dashboard: "نظرة عامة", bookings: "الحجوزات", customers: "الزبائن", ads: "الإعلانات الممولة", employees: "الموظفون", expenses: "المصاريف", assets: "الأصول", transfers: "التحويلات", accounting: "المحاسبة", reports: "التقارير", settings: "الإعدادات",
 };
 const currencyTick = (value: number) => new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 0 }).format(value);
 
@@ -41,6 +47,16 @@ export function AppShell({ email }: { email: string }) {
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [transfers, setTransfers] = useState<Transfer[]>([]);
+  const [campaigns, setCampaigns] = useState<AdCampaign[]>([]);
+  const [bookingPayments, setBookingPayments] = useState<BookingPayment[]>([]);
+  const [employees, setEmployees] = useState<Employee[]>([]);
+  const [employeeAdvances, setEmployeeAdvances] = useState<EmployeeAdvance[]>([]);
+  const [payrollRuns, setPayrollRuns] = useState<PayrollRun[]>([]);
+  const [payrollPayments, setPayrollPayments] = useState<PayrollPayment[]>([]);
+  const [advanceDeductions, setAdvanceDeductions] = useState<{ advance_id: string; payroll_run_id: string; amount: number }[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([]);
+  const [journalLines, setJournalLines] = useState<JournalLine[]>([]);
   const [settings, setSettings] = useState<Settings | null>(null);
   const [workspaceId, setWorkspaceId] = useState("");
   const [workspaceName, setWorkspaceName] = useState("مساحة العمل");
@@ -50,27 +66,56 @@ export function AppShell({ email }: { email: string }) {
   const [toast, setToast] = useState("");
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState("All");
-  const [modal, setModal] = useState<{ module: Exclude<ModuleKey, "dashboard" | "reports" | "settings">; row?: RecordRow } | null>(null);
+  const [modal, setModal] = useState<{ module: "bookings" | "expenses" | "assets" | "transfers"; row?: RecordRow } | null>(null);
+  const [detailBookingId, setDetailBookingId] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true); setError("");
-    const [memberResult, bookingResult, expenseResult, assetResult, transferResult] = await Promise.all([
+    const [memberResult, bookingResult, expenseResult, assetResult, transferResult, campaignResult, paymentResult, employeeResult, advanceResult, payrollResult, payrollPaymentResult, deductionResult, accountResult, entryResult, lineResult] = await Promise.all([
       supabase.from("workspace_members").select("workspace_id, workspaces(name)").limit(1).maybeSingle(),
       supabase.from("bookings").select("*").order("event_date", { ascending: false }).limit(1000),
       supabase.from("expenses").select("*").order("expense_date", { ascending: false }).limit(1000),
       supabase.from("assets").select("*").order("purchase_date", { ascending: false }).limit(1000),
       supabase.from("transfers").select("*").order("transfer_date", { ascending: false }).limit(1000),
+      supabase.from("ad_campaigns").select("*").order("starts_on", { ascending: false }).limit(1000),
+      supabase.from("booking_payments").select("*").order("payment_date", { ascending: false }).limit(3000),
+      supabase.from("employees").select("*").order("full_name").limit(1000),
+      supabase.from("employee_advances").select("*").order("advance_date", { ascending: false }).limit(3000),
+      supabase.from("payroll_runs").select("*").order("period_month", { ascending: false }).limit(3000),
+      supabase.from("payroll_payments").select("*").order("payment_date", { ascending: false }).limit(5000),
+      supabase.from("advance_deductions").select("advance_id,payroll_run_id,amount").limit(5000),
+      supabase.from("accounts").select("*").order("code").limit(1000),
+      supabase.from("journal_entries").select("*").order("entry_date", { ascending: false }).limit(5000),
+      supabase.from("journal_lines").select("*").limit(20000),
     ]);
-    const failure = [memberResult.error, bookingResult.error, expenseResult.error, assetResult.error, transferResult.error].find(Boolean);
+    const failure = [memberResult.error, bookingResult.error, expenseResult.error, assetResult.error, transferResult.error, campaignResult.error, paymentResult.error, employeeResult.error, advanceResult.error, payrollResult.error, payrollPaymentResult.error, deductionResult.error, accountResult.error, entryResult.error, lineResult.error].find(Boolean);
     if (failure) { setError(failure.message); setLoading(false); return; }
     const member = memberResult.data as unknown as { workspace_id: string; workspaces: { name: string } | null } | null;
     if (!member?.workspace_id) { setError("لم يتم العثور على مساحة عمل لهذا الحساب. راجع إعداد قاعدة البيانات في README."); setLoading(false); return; }
     const id = member.workspace_id;
     setWorkspaceId(id); setWorkspaceName(member.workspaces?.name || "مساحة العمل");
-    setBookings((bookingResult.data || []) as Booking[]);
+    const paymentRows = (paymentResult.data || []) as BookingPayment[];
+    const bookingRows = (bookingResult.data || []) as Booking[];
+    setBookings(bookingRows.map((booking) => ({
+      ...booking,
+      paid_amount: paymentRows.filter((payment) => payment.booking_id === booking.id).reduce((total, payment) => {
+        const amount = number(payment.cash_amount) + number(payment.card_amount) + number(payment.bank_amount);
+        return total + (payment.direction === "refund" ? -amount : amount);
+      }, 0),
+    })));
     setExpenses((expenseResult.data || []) as Expense[]);
     setAssets((assetResult.data || []) as Asset[]);
     setTransfers((transferResult.data || []) as Transfer[]);
+    setCampaigns((campaignResult.data || []) as AdCampaign[]);
+    setBookingPayments(paymentRows);
+    setEmployees((employeeResult.data || []) as Employee[]);
+    setEmployeeAdvances((advanceResult.data || []) as EmployeeAdvance[]);
+    setPayrollRuns((payrollResult.data || []) as PayrollRun[]);
+    setPayrollPayments((payrollPaymentResult.data || []) as PayrollPayment[]);
+    setAdvanceDeductions((deductionResult.data || []) as { advance_id: string; payroll_run_id: string; amount: number }[]);
+    setAccounts((accountResult.data || []) as Account[]);
+    setJournalEntries((entryResult.data || []) as JournalEntry[]);
+    setJournalLines((lineResult.data || []) as JournalLine[]);
     const settingResult = await supabase.from("business_settings").select("workspace_id, opening_cash, opening_bank").eq("workspace_id", id).maybeSingle();
     if (settingResult.error) setError(settingResult.error.message);
     else if (settingResult.data) setSettings(settingResult.data as Settings);
@@ -93,25 +138,62 @@ export function AppShell({ email }: { email: string }) {
     await supabase.auth.signOut(); window.location.reload();
   }
 
-  async function saveRecord(module: Exclude<ModuleKey, "dashboard" | "reports" | "settings">, rowId: string | undefined, form: Record<string, string>) {
+  async function saveRecord(module: "bookings" | "expenses" | "assets" | "transfers", rowId: string | undefined, form: Record<string, string>) {
     setSaving(true); setError("");
-    const schema = fieldsFor(module, bookings);
+    const schema = fieldsFor(module, bookings, campaigns);
     const payload: Record<string, unknown> = { workspace_id: workspaceId };
     for (const field of schema) {
       const raw = form[field.key] ?? "";
       payload[field.key] = field.type === "number" ? (raw === "" ? 0 : Number(raw)) : raw.trim() === "" ? null : raw.trim();
     }
-    if (module === "bookings") payload.phone = form.phone.trim() || null;
+    if (module === "bookings") {
+      payload.phone = form.phone.trim() || null;
+      payload.ad_campaign_id = form.ad_campaign_id || null;
+      const status = form.status;
+      if (status === "Pending" && (!rowId || (modal?.row as Booking | undefined)?.status !== "Pending")) {
+        payload.hold_expires_at = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      } else if (status !== "Pending") payload.hold_expires_at = null;
+    }
+    if (module === "expenses") payload.ad_campaign_id = form.ad_campaign_id || null;
+    if (module === "expenses" || module === "assets") {
+      payload.payment_method = Number(form.cash_paid || 0) > 0 && Number(form.card_paid || 0) + Number(form.bank_paid || 0) === 0 ? "Cash" : "Bank";
+    }
     const table = tableFor[module];
     const result = rowId
-      ? await supabase.from(table).update(payload as never).eq("id", rowId).eq("workspace_id", workspaceId)
-      : await supabase.from(table).insert(payload as never);
+      ? await supabase.from(table).update(payload as never).eq("id", rowId).eq("workspace_id", workspaceId).select("*").single()
+      : await supabase.from(table).insert(payload as never).select("*").single();
     if (result.error) { setError(result.error.message); setSaving(false); return false; }
+    try {
+      const saved = result.data as unknown as RecordRow;
+      if (module === "expenses") await postExpenseJournal(supabase, workspaceId, accounts, saved as Expense);
+      if (module === "assets") await postAssetJournal(supabase, workspaceId, accounts, saved as Asset);
+      if (module === "transfers") await postTransferJournal(supabase, workspaceId, accounts, saved as Transfer);
+      if (module === "bookings") {
+        const booking = saved as Booking;
+        if (booking.status === "Completed") {
+          await postBookingRevenueJournal(supabase, workspaceId, accounts, booking, bookingPayments.filter((payment) => payment.booking_id === booking.id));
+          if (bookingCost(booking) > 0) await postBookingCostJournal(supabase, workspaceId, accounts, booking);
+        } else if (rowId && (modal?.row as Booking | undefined)?.status === "Completed") {
+          await reverseSourceJournal(supabase, workspaceId, "booking_revenue", booking.id, `إيراد الحجز · ${booking.client_name}`);
+          await reverseSourceJournal(supabase, workspaceId, "booking_cost", booking.id, `تكاليف الحجز · ${booking.client_name}`);
+        }
+      }
+    } catch (postingError) {
+      setError(postingError instanceof Error ? `تم حفظ السجل لكن تعذر ترحيل قيده: ${postingError.message}` : "تم حفظ السجل لكن تعذر ترحيل قيده.");
+    }
     await refresh(); setSaving(false); setModal(null); setToast(rowId ? "تم تحديث السجل" : "تمت إضافة السجل"); return true;
   }
 
-  async function removeRecord(module: Exclude<ModuleKey, "dashboard" | "reports" | "settings">, id: string) {
+  async function removeRecord(module: "bookings" | "expenses" | "assets" | "transfers", id: string) {
     if (!window.confirm("هل تريد حذف هذا السجل؟ لا يمكن التراجع عن الحذف.")) return;
+    try {
+      if (module === "bookings") {
+        const booking = bookings.find((item) => item.id === id);
+        for (const payment of bookingPayments.filter((item) => item.booking_id === id)) await reverseSourceJournal(supabase, workspaceId, "booking_payment", payment.id, "حركة حجز محذوف");
+        await reverseSourceJournal(supabase, workspaceId, "booking_revenue", id, "حجز محذوف");
+        await reverseSourceJournal(supabase, workspaceId, "booking_cost", id, "حجز محذوف");
+      } else await reverseSourceJournal(supabase, workspaceId, module === "expenses" ? "expense" : module === "assets" ? "asset" : "transfer", id, "سجل محذوف");
+    } catch (postingError) { setError(postingError instanceof Error ? postingError.message : "تعذر عكس القيد المحاسبي"); return; }
     const { error: removeError } = await supabase.from(tableFor[module]).delete().eq("id", id).eq("workspace_id", workspaceId);
     if (removeError) setError(removeError.message); else { await refresh(); setToast("تم حذف السجل"); }
   }
@@ -164,15 +246,21 @@ export function AppShell({ email }: { email: string }) {
             {active === "dashboard" && <Dashboard stats={stats} bookings={bookings} expenses={expenses} assets={assets} transfers={transfers} monthly={monthly} onOpen={(key) => setActive(key)} />}
             {active === "reports" && <Reports monthly={monthly} bookings={bookings} expenses={expenses} />}
             {active === "settings" && <SettingsPage settings={settings} onSave={saveSettings} saving={saving} />}
+            {active === "customers" && <CustomersPage bookings={bookings} payments={bookingPayments} />}
+            {active === "ads" && <AdsPage workspaceId={workspaceId} campaigns={campaigns} expenses={expenses} onRefresh={refresh} onToast={setToast} onError={setError} />}
+            {active === "employees" && <EmployeesPage workspaceId={workspaceId} employees={employees} advances={employeeAdvances} payrollRuns={payrollRuns} payrollPayments={payrollPayments} advanceDeductions={advanceDeductions} onRefresh={refresh} onToast={setToast} onError={setError} />}
+            {active === "accounting" && <AccountingPage workspaceId={workspaceId} accounts={accounts} entries={journalEntries} lines={journalLines} bookings={bookings} bookingPayments={bookingPayments} expenses={expenses} assets={assets} transfers={transfers} employees={employees} advances={employeeAdvances} payrollRuns={payrollRuns} payrollPayments={payrollPayments} onRefresh={refresh} onToast={setToast} onError={setError} />}
             {["bookings", "expenses", "assets", "transfers"].includes(active) && <RecordsPage
               module={active as "bookings" | "expenses" | "assets" | "transfers"} rows={filteredRows} query={query} setQuery={setQuery}
-              filter={filter} setFilter={setFilter} onAdd={() => setModal({ module: active as Exclude<ModuleKey, "dashboard" | "reports" | "settings"> })}
-              onEdit={(row) => setModal({ module: active as Exclude<ModuleKey, "dashboard" | "reports" | "settings">, row })}
-              onDelete={(id) => void removeRecord(active as Exclude<ModuleKey, "dashboard" | "reports" | "settings">, id)} />}
+              filter={filter} setFilter={setFilter} onAdd={() => setModal({ module: active as "bookings" | "expenses" | "assets" | "transfers" })}
+              onEdit={(row) => setModal({ module: active as "bookings" | "expenses" | "assets" | "transfers", row })}
+              onDelete={(id) => void removeRecord(active as "bookings" | "expenses" | "assets" | "transfers", id)}
+              onDetails={(row) => { if (active === "bookings") setDetailBookingId(row.id); }} />}
           </>}
         </div>
       </main>
-      {modal && <RecordModal module={modal.module} row={modal.row} bookings={bookings} saving={saving} onClose={() => setModal(null)} onSave={(form) => saveRecord(modal.module, modal.row?.id, form)} />}
+      {modal && <RecordModal module={modal.module} row={modal.row} bookings={bookings} campaigns={campaigns} saving={saving} onClose={() => setModal(null)} onSave={(form) => saveRecord(modal.module, modal.row?.id, form)} />}
+      {detailBookingId && bookings.some((item) => item.id === detailBookingId) && <BookingDetailsDialog booking={bookings.find((item) => item.id === detailBookingId)!} payments={bookingPayments.filter((item) => item.booking_id === detailBookingId)} expenses={expenses.filter((item) => item.linked_booking_id === detailBookingId)} campaigns={campaigns} accounts={accounts} onClose={() => setDetailBookingId(null)} onRefresh={refresh} onError={setError} onToast={setToast} />}
       {toast && <div className="toast"><Check size={17} />{toast}</div>}
     </div>
   );
@@ -182,7 +270,7 @@ type Summary = ReturnType<typeof summarize>;
 function Dashboard({ stats, bookings, expenses, assets, transfers, monthly, onOpen }: { stats: Summary; bookings: Booking[]; expenses: Expense[]; assets: Asset[]; transfers: Transfer[]; monthly: ReturnType<typeof monthlySeries>; onOpen: (key: ModuleKey) => void }) {
   const today = localDateKey(new Date());
   const upcoming = [...bookings]
-    .filter((item) => item.status !== "Cancelled" && item.event_date >= today)
+    .filter((item) => item.status !== "Cancelled" && item.event_date >= today && !(item.status === "Pending" && item.hold_expires_at && new Date(item.hold_expires_at).getTime() <= Date.now()))
     .sort((a, b) => a.event_date.localeCompare(b.event_date))
     .slice(0, 2);
   const activeBookings = bookings.filter((item) => item.status !== "Cancelled").length;
@@ -300,9 +388,9 @@ function Metric({ title, value, icon: Icon, tone }: { title: string; value: stri
   return <article className="summary-card report-metric-card"><div className={`metric-icon ${tone}`}><Icon size={19} /></div><p>{title}</p><strong className="metric-value">{value}</strong></article>;
 }
 
-function RecordsPage({ module, rows, query, setQuery, filter, setFilter, onAdd, onEdit, onDelete }: {
+function RecordsPage({ module, rows, query, setQuery, filter, setFilter, onAdd, onEdit, onDelete, onDetails }: {
   module: "bookings" | "expenses" | "assets" | "transfers"; rows: RecordRow[]; query: string; setQuery: (value: string) => void;
-  filter: string; setFilter: (value: string) => void; onAdd: () => void; onEdit: (row: RecordRow) => void; onDelete: (id: string) => void;
+  filter: string; setFilter: (value: string) => void; onAdd: () => void; onEdit: (row: RecordRow) => void; onDelete: (id: string) => void; onDetails: (row: RecordRow) => void;
 }) {
   const title: Record<string, string> = { bookings: "سجل الحجوزات", expenses: "سجل المصاريف", assets: "الأصول والمعدات", transfers: "سجل التحويلات" };
   const english: Record<string, string> = { bookings: "Bookings ledger", expenses: "Expense ledger", assets: "Assets register", transfers: "Transfers ledger" };
@@ -312,7 +400,7 @@ function RecordsPage({ module, rows, query, setQuery, filter, setFilter, onAdd, 
   return <>
     <div className="welcome-row records-heading"><div><p className="eyebrow">{english[module]}</p><h1>{title[module]}</h1><p className="muted">{descriptions[module]}</p></div><button className="primary-button" onClick={onAdd}><Plus size={18} /> {module === "bookings" ? "إضافة حجز" : module === "expenses" ? "تسجيل مصروف" : module === "assets" ? "إضافة أصل" : "تسجيل تحويل"}</button></div>
     <section className="panel records-panel"><div className="records-toolbar"><div className="search-box"><Search size={17} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="ابحث في السجلات…" /></div><div className="toolbar-right">{statuses.length > 0 && <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="تصفية حسب الحالة">{statuses.map((value) => <option key={value} value={value}>{value === "All" ? "كل الحالات" : value}</option>)}</select>}<span className="rows-count">{rows.length} سجل</span></div></div>
-      {rows.length ? <div className="table-scroll"><table className="records-table"><thead><tr>{columns.map((column) => <th key={column.key}>{column.label}</th>)}<th>إجراءات</th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}>{columns.map((column) => <td key={column.key}>{renderCell(row, column.key)}</td>)}<td><div className="row-actions"><button onClick={() => onEdit(row)} title="تعديل"><SlidersHorizontal size={15} /></button><button onClick={() => onDelete(row.id)} title="حذف" className="delete-action"><X size={15} /></button></div></td></tr>)}</tbody></table></div> : <EmptyState title={query ? "لا توجد نتائج مطابقة" : "لا توجد سجلات بعد"} text={query ? "جرّب كلمة بحث أخرى." : "ابدأ بإضافة أول سجل إلى هذا القسم."} onClick={onAdd} button={module === "bookings" ? "إضافة حجز" : "إضافة سجل"} />}
+      {rows.length ? <div className="table-scroll"><table className="records-table"><thead><tr>{columns.map((column) => <th key={column.key}>{column.label}</th>)}<th>إجراءات</th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}>{columns.map((column) => <td key={column.key}>{renderCell(row, column.key)}</td>)}<td><div className="row-actions">{module === "bookings" && <button onClick={() => onDetails(row)} title="التفاصيل"><Eye size={15} /></button>}<button onClick={() => onEdit(row)} title="تعديل"><SlidersHorizontal size={15} /></button><button onClick={() => onDelete(row.id)} title="حذف" className="delete-action"><X size={15} /></button></div></td></tr>)}</tbody></table></div> : <EmptyState title={query ? "لا توجد نتائج مطابقة" : "لا توجد سجلات بعد"} text={query ? "جرّب كلمة بحث أخرى." : "ابدأ بإضافة أول سجل إلى هذا القسم."} onClick={onAdd} button={module === "bookings" ? "إضافة حجز" : "إضافة سجل"} />}
       <div className="table-footer"><span>تعرض البيانات المحفوظة في مساحة عملك فقط.</span><span>{rows.length} من {rows.length} سجل</span></div>
     </section>
   </>;
@@ -320,7 +408,7 @@ function RecordsPage({ module, rows, query, setQuery, filter, setFilter, onAdd, 
 
 type Column = { key: string; label: string };
 function columnsFor(module: "bookings" | "expenses" | "assets" | "transfers"): Column[] {
-  if (module === "bookings") return [{ key: "client_name", label: "العميل" }, { key: "event_date", label: "موعد المناسبة" }, { key: "booking_value", label: "قيمة الحجز" }, { key: "deposit_amount", label: "العربون" }, { key: "collected", label: "المحصّل" }, { key: "remaining", label: "المتبقي" }, { key: "status", label: "الحالة" }];
+  if (module === "bookings") return [{ key: "client_name", label: "الزبون" }, { key: "event_date", label: "موعد المناسبة" }, { key: "venue", label: "المكان" }, { key: "booking_value", label: "قيمة الحجز" }, { key: "collected", label: "المدفوع" }, { key: "remaining", label: "المتبقي" }, { key: "status", label: "الحالة" }];
   if (module === "expenses") return [{ key: "expense_date", label: "التاريخ" }, { key: "expense_type", label: "التصنيف" }, { key: "description", label: "الوصف" }, { key: "amount", label: "المبلغ" }, { key: "payment_method", label: "طريقة الدفع" }];
   if (module === "assets") return [{ key: "name", label: "الأصل" }, { key: "category", label: "الفئة" }, { key: "quantity", label: "الكمية" }, { key: "unit_cost", label: "تكلفة الوحدة" }, { key: "total_cost", label: "إجمالي التكلفة" }, { key: "total_revenue", label: "إيرادات الأصل" }, { key: "status", label: "الحالة" }];
   return [{ key: "transfer_date", label: "التاريخ" }, { key: "transfer_type", label: "نوع الحركة" }, { key: "amount", label: "المبلغ" }, { key: "notes", label: "ملاحظات" }];
@@ -328,20 +416,24 @@ function columnsFor(module: "bookings" | "expenses" | "assets" | "transfers"): C
 
 function renderCell(row: RecordRow, key: string) {
   const record = row as unknown as Record<string, unknown>;
-  if (key === "status") return <StatusBadge value={String(record[key] || "Pending")} />;
+  if (key === "status") {
+    const expiredHold = row && "event_date" in row && row.status === "Pending" && row.hold_expires_at && new Date(row.hold_expires_at).getTime() <= Date.now();
+    return <StatusBadge value={expiredHold ? "Expired" : String(record[key] || "Pending")} />;
+  }
   if (key.endsWith("date")) return <span className="date-cell">{formatDate(String(record[key] || ""))}</span>;
   if (key === "booking_value" || key === "deposit_amount" || key === "amount" || key === "unit_cost" || key === "total_revenue") return <span className="strong-cell">{currency(number(record[key]))}</span>;
   if (key === "collected") return <span className="strong-cell">{currency(bookingCollected(row as Booking))}</span>;
   if (key === "remaining") return currency(Math.max(0, number((row as Booking).booking_value) - bookingCollected(row as Booking)));
   if (key === "total_cost") return currency(assetCost(row as Asset));
   if (key === "client_name" || key === "name") return <b>{String(record[key] || "—")}</b>;
+  if (key === "venue") return <span>{String(record[key] || "—")}</span>;
   return <span>{String(record[key] || "—")}</span>;
 }
 
 function StatusBadge({ value }: { value: string }) {
   const normalized = value.toLowerCase();
-  const className = normalized === "completed" || normalized === "available" ? "complete" : normalized === "confirmed" || normalized === "rented" ? "confirmed" : normalized === "cancelled" || normalized === "damaged" || normalized === "retired" ? "cancelled" : normalized === "maintenance" ? "pending" : "pending";
-  const translated: Record<string, string> = { Pending: "قيد الانتظار", Confirmed: "مؤكد", Completed: "مكتمل", Cancelled: "ملغي", Available: "متاح", Rented: "مؤجر", Maintenance: "صيانة", Damaged: "تالف", Retired: "مستبعد" };
+  const className = normalized === "completed" || normalized === "available" ? "complete" : normalized === "confirmed" || normalized === "rented" ? "confirmed" : normalized === "cancelled" || normalized === "expired" || normalized === "damaged" || normalized === "retired" ? "cancelled" : normalized === "maintenance" ? "pending" : "pending";
+  const translated: Record<string, string> = { Pending: "مبدئي", Confirmed: "مؤكد", Completed: "مكتمل", Cancelled: "ملغي", Expired: "انتهى مؤقتاً", Available: "متاح", Rented: "مؤجر", Maintenance: "صيانة", Damaged: "تالف", Retired: "مستبعد" };
   return <span className={`status-badge ${className}`}><i />{translated[value] || value}</span>;
 }
 
@@ -356,30 +448,32 @@ function EmptyState({ title, text, onClick, button }: { title: string; text: str
   return <div className="empty-state"><div className="empty-icon"><CalendarDays size={22} /></div><h3>{title}</h3><p>{text}</p><button className="secondary-button" onClick={onClick}><Plus size={16} />{button}</button></div>;
 }
 
-function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", bookings: Booking[]): FieldSpec[] {
-  const method = ["Cash", "Bank"];
+function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", bookings: Booking[], campaigns: AdCampaign[]): FieldSpec[] {
   if (module === "bookings") return [
-    { key: "client_name", label: "اسم العميل", type: "text", required: true }, { key: "phone", label: "رقم الهاتف", type: "text" },
+    { key: "client_name", label: "اسم الزبون", type: "text", required: true }, { key: "phone", label: "رقم الهاتف", type: "text" },
+    { key: "venue", label: "مكان المناسبة", type: "text" },
     { key: "event_date", label: "تاريخ المناسبة", type: "date", required: true }, { key: "booking_value", label: "قيمة الحجز (LYD)", type: "number", required: true, min: 0, step: 0.01 },
-    { key: "booking_items", label: "تفاصيل الحجز", type: "textarea" }, { key: "deposit_amount", label: "العربون (LYD)", type: "number", min: 0, step: 0.01 },
-    { key: "deposit_date", label: "تاريخ دفع العربون", type: "date" }, { key: "deposit_payment_method", label: "طريقة دفع العربون", type: "select", options: ["Cash", "Bank"] },
-    { key: "balance_payment_method", label: "طريقة دفع الباقي", type: "select", options: ["Cash", "Bank"] },
+    { key: "booking_items", label: "تفاصيل الحجز", type: "textarea" },
     { key: "status", label: "حالة الحجز", type: "select", required: true, options: ["Pending", "Confirmed", "Completed", "Cancelled"] },
-    { key: "transport_cost", label: "تكلفة النقل (LYD)", type: "number", min: 0, step: 0.01 }, { key: "printing_cost", label: "تكلفة الطباعة (LYD)", type: "number", min: 0, step: 0.01 },
-    { key: "additional_cost", label: "مصاريف إضافية (LYD)", type: "number", min: 0, step: 0.01 }, { key: "cost_payment_method", label: "طريقة دفع تكاليف الحجز", type: "select", options: method },
     { key: "notes", label: "ملاحظات", type: "textarea" },
   ];
   if (module === "expenses") return [
     { key: "expense_date", label: "التاريخ", type: "date", required: true }, { key: "expense_type", label: "نوع المصروف", type: "select", required: true, options: expenseTypes },
     { key: "description", label: "وصف المصروف", type: "text", required: true }, { key: "amount", label: "المبلغ (LYD)", type: "number", required: true, min: 0, step: 0.01 },
-    { key: "payment_method", label: "طريقة الدفع", type: "select", required: true, options: method },
+    { key: "cash_paid", label: "المدفوع نقداً", type: "number", min: 0, step: 0.01 },
+    { key: "card_paid", label: "المدفوع بالبطاقة", type: "number", min: 0, step: 0.01 },
+    { key: "bank_paid", label: "المدفوع بالتحويل", type: "number", min: 0, step: 0.01 },
     { key: "linked_booking_id", label: "مرتبط بحجز (اختياري)", type: "select", options: ["", ...bookings.map((item) => `${item.id}::${item.client_name} · ${item.event_date}`)] },
+    { key: "ad_campaign_id", label: "حملة إعلانية (اختياري)", type: "select", options: ["", ...campaigns.map((item) => `${item.id}::${item.name}`)] },
     { key: "notes", label: "ملاحظات", type: "textarea" },
   ];
   if (module === "assets") return [
     { key: "name", label: "اسم الأصل", type: "text", required: true }, { key: "category", label: "الفئة", type: "select", required: true, options: assetCategories },
     { key: "quantity", label: "الكمية", type: "number", required: true, min: 1, step: 1 }, { key: "unit_cost", label: "تكلفة الوحدة (LYD)", type: "number", required: true, min: 0, step: 0.01 },
-    { key: "purchase_date", label: "تاريخ الشراء", type: "date", required: true }, { key: "payment_method", label: "طريقة الدفع", type: "select", required: true, options: method },
+    { key: "purchase_date", label: "تاريخ الشراء", type: "date", required: true },
+    { key: "cash_paid", label: "المدفوع نقداً", type: "number", min: 0, step: 0.01 },
+    { key: "card_paid", label: "المدفوع بالبطاقة", type: "number", min: 0, step: 0.01 },
+    { key: "bank_paid", label: "المدفوع بالتحويل", type: "number", min: 0, step: 0.01 },
     { key: "status", label: "الحالة", type: "select", required: true, options: ["Available", "Rented", "Maintenance", "Damaged", "Retired"] },
     { key: "rental_count", label: "عدد مرات التأجير", type: "number", min: 0, step: 1 }, { key: "total_revenue", label: "إيرادات الأصل (LYD)", type: "number", min: 0, step: 0.01 },
     { key: "notes", label: "ملاحظات", type: "textarea" },
@@ -390,38 +484,74 @@ function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", boo
   ];
 }
 
-function RecordModal({ module, row, bookings, saving, onClose, onSave }: {
-  module: "bookings" | "expenses" | "assets" | "transfers"; row?: RecordRow; bookings: Booking[]; saving: boolean; onClose: () => void; onSave: (form: Record<string, string>) => Promise<boolean>;
+function RecordModal({ module, row, bookings, campaigns, saving, onClose, onSave }: {
+  module: "bookings" | "expenses" | "assets" | "transfers"; row?: RecordRow; bookings: Booking[]; campaigns: AdCampaign[]; saving: boolean; onClose: () => void; onSave: (form: Record<string, string>) => Promise<boolean>;
 }) {
-  const fields = fieldsFor(module, bookings);
+  const fields = fieldsFor(module, bookings, campaigns);
   const record = row as unknown as Record<string, unknown> | undefined;
   const defaultDate = new Date().toISOString().slice(0, 10);
   const initial = Object.fromEntries(fields.map((field) => {
     const value = record?.[field.key];
     if (field.type === "date") return [field.key, typeof value === "string" ? value.slice(0, 10) : defaultDate];
-    if (field.key === "status" && value == null) return [field.key, module === "bookings" ? "Confirmed" : "Available"];
+    if (field.key === "status" && value == null) return [field.key, module === "bookings" ? "Pending" : "Available"];
     if (field.key === "quantity" && value == null) return [field.key, "1"];
     if (field.type === "number") return [field.key, value == null ? "0" : String(value)];
     if (field.key === "linked_booking_id" && value) { const linked = bookings.find((item) => item.id === value); return [field.key, linked ? `${linked.id}::${linked.client_name} · ${linked.event_date}` : ""]; }
+    if (field.key === "ad_campaign_id" && value) { const campaign = campaigns.find((item) => item.id === value); return [field.key, campaign ? `${campaign.id}::${campaign.name}` : ""]; }
     return [field.key, typeof value === "string" ? value : ""];
   }));
-  const [form, setForm] = useState<Record<string, string>>(initial);
+  const [form, setForm] = useState<Record<string, string>>({
+    ...initial,
+    ad_campaign_id: module === "bookings" ? String(record?.ad_campaign_id || "") : initial.ad_campaign_id || "",
+    ad_linked: record?.ad_campaign_id ? "true" : "false",
+  });
   const [localError, setLocalError] = useState("");
+  const [conflictWarning, setConflictWarning] = useState("");
   const title = row ? "تعديل السجل" : module === "bookings" ? "إضافة حجز جديد" : module === "expenses" ? "تسجيل مصروف" : module === "assets" ? "إضافة أصل للنشاط" : "تسجيل حركة مالية";
+  const today = new Date().toISOString().slice(0, 10);
+  const activeCampaigns = campaigns.filter((campaign) => campaign.status === "active" && campaign.starts_on <= today && (!campaign.ends_on || campaign.ends_on >= today));
+  const chosenCampaign = campaigns.find((campaign) => campaign.id === form.ad_campaign_id);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setLocalError("");
     const outgoing = { ...form };
     if (module === "expenses" && outgoing.linked_booking_id) outgoing.linked_booking_id = outgoing.linked_booking_id.split("::")[0];
-    if (module === "bookings" && Number(outgoing.deposit_amount) > 0 && !outgoing.deposit_payment_method) { setLocalError("حدد طريقة دفع العربون."); return; }
-    if (module === "bookings" && Number(outgoing.booking_value) < Number(outgoing.deposit_amount)) { setLocalError("يجب أن يكون العربون أقل من قيمة الحجز أو مساوياً لها."); return; }
-    if (module === "bookings" && Number(outgoing.transport_cost) + Number(outgoing.printing_cost) + Number(outgoing.additional_cost) > 0 && !outgoing.cost_payment_method) { setLocalError("حدد طريقة دفع تكاليف الحجز."); return; }
-    if (module === "bookings" && outgoing.status === "Completed" && Number(outgoing.booking_value) > Number(outgoing.deposit_amount) && !outgoing.balance_payment_method) { setLocalError("حدد طريقة دفع المبلغ المتبقي للحجز المكتمل."); return; }
+    if (module === "expenses" && outgoing.ad_campaign_id) outgoing.ad_campaign_id = outgoing.ad_campaign_id.split("::")[0];
+    if (module === "bookings") {
+      outgoing.ad_campaign_id = outgoing.ad_linked === "true" ? outgoing.ad_campaign_id : "";
+      if (outgoing.ad_linked === "true" && !outgoing.ad_campaign_id) { setLocalError("اختر الإعلان المرتبط بالحجز."); return; }
+      if (chosenCampaign && !activeCampaigns.some((campaign) => campaign.id === chosenCampaign.id) && chosenCampaign.id !== record?.ad_campaign_id) { setLocalError("الإعلان المحدد غير نشط حالياً."); return; }
+      const venue = (outgoing.venue || "").trim().toLocaleLowerCase();
+      const conflicting = venue ? bookings.find((booking) => booking.id !== row?.id && booking.status !== "Cancelled" && booking.event_date === outgoing.event_date && (booking.venue || "").trim().toLocaleLowerCase() === venue && (booking.status !== "Pending" || !booking.hold_expires_at || new Date(booking.hold_expires_at).getTime() > Date.now())) : undefined;
+      if (conflicting) {
+        setConflictWarning(`يوجد حجز آخر في ${conflicting.venue} يوم ${formatDate(conflicting.event_date)}. يمكنك متابعة الحفظ أو الرجوع لتعديل الموعد أو المكان.`);
+        return;
+      }
+    }
+    if (module === "expenses" || module === "assets") {
+      const total = module === "expenses" ? Number(outgoing.amount || 0) : Number(outgoing.quantity || 0) * Number(outgoing.unit_cost || 0);
+      const paid = Number(outgoing.cash_paid || 0) + Number(outgoing.card_paid || 0) + Number(outgoing.bank_paid || 0);
+      if (paid > total + 0.001) { setLocalError("المدفوع لا يمكن أن يتجاوز إجمالي التكلفة."); return; }
+      if (paid === 0 && total > 0) outgoing.cash_paid = String(total);
+    }
+    setConflictWarning("");
+    await onSave(outgoing);
+  }
+  async function saveDespiteConflict() {
+    const outgoing = { ...form, ad_campaign_id: form.ad_linked === "true" ? form.ad_campaign_id : "" };
+    setConflictWarning("");
     await onSave(outgoing);
   }
   return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="record-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" dir="rtl">
     <div className="modal-head"><div><p className="eyebrow">{row ? "تعديل البيانات" : "سجل جديد"}</p><h2 id="modal-title">{title}</h2></div><button className="icon-button" onClick={onClose} aria-label="إغلاق"><X size={19} /></button></div>
-    <form onSubmit={submit}><div className="modal-fields">{fields.map((field) => <label key={field.key} className={field.type === "textarea" ? "wide-field" : ""}>{field.label}{field.type === "select" ? <select required={field.required} value={form[field.key] || ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })}><option value="">{field.required ? "اختر من القائمة" : "— اختياري —"}</option>{field.options?.filter((option) => option !== "").map((option) => <option key={option} value={option}>{field.key === "linked_booking_id" ? option.split("::")[1] : option}</option>)}</select> : field.type === "textarea" ? <textarea rows={3} value={form[field.key] || ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })} /> : <input type={field.type} required={field.required} min={field.min} step={field.step} value={form[field.key] ?? ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })} />}</label>)}</div>
-      {localError && <p className="form-error">{localError}</p>}<div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>إلغاء</button><button className="primary-button" disabled={saving}>{saving ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />}{row ? "حفظ التعديل" : "حفظ السجل"}</button></div></form>
+    <form onSubmit={submit}>
+      {module === "bookings" && <div className="mb-4 rounded-lg border border-dashboard-line bg-dashboard-soft/60 p-3">
+        <label className="flex items-center gap-2 text-sm font-medium text-dashboard-ink"><input type="checkbox" checked={form.ad_linked === "true"} onChange={(event) => setForm({ ...form, ad_linked: event.target.checked ? "true" : "false", ad_campaign_id: event.target.checked ? form.ad_campaign_id : "" })} />مرتبط بإعلان</label>
+        {form.ad_linked === "true" && <label className="mt-3 grid gap-1 text-xs text-dashboard-muted">الإعلان النشط<select value={form.ad_campaign_id || ""} onChange={(event) => setForm({ ...form, ad_campaign_id: event.target.value })}><option value="">اختر إعلاناً نشطاً</option>{activeCampaigns.map((campaign) => <option key={campaign.id} value={campaign.id}>{campaign.name} · {campaign.platform}</option>)}{chosenCampaign && !activeCampaigns.some((campaign) => campaign.id === chosenCampaign.id) && <option value={chosenCampaign.id}>{chosenCampaign.name} · من حملة قديمة</option>}</select>{!activeCampaigns.length && <small>لا توجد حملات نشطة حالياً.</small>}</label>}
+      </div>}
+      <div className="modal-fields">{fields.map((field) => <label key={field.key} className={field.type === "textarea" ? "wide-field" : ""}>{field.label}{field.type === "select" ? <select required={field.required} value={form[field.key] || ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })}><option value="">{field.required ? "اختر من القائمة" : "— اختياري —"}</option>{field.options?.filter((option) => option !== "").map((option) => <option key={option} value={option}>{field.key === "linked_booking_id" || field.key === "ad_campaign_id" ? option.split("::")[1] : option}</option>)}</select> : field.type === "textarea" ? <textarea rows={3} value={form[field.key] || ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })} /> : <input type={field.type} required={field.required} min={field.min} step={field.step} value={form[field.key] ?? ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })} />}</label>)}</div>
+      {conflictWarning && <div className="form-error"><p>{conflictWarning}</p><button type="button" className="primary-button mt-2" onClick={saveDespiteConflict}>حفظ الحجز رغم التعارض</button></div>}
+      {localError && <p className="form-error">{localError}</p>}<div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>إلغاء</button><button className="primary-button" disabled={saving}>{saving ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />}{row ? "حفظ التعديل" : "حفظ السجل"}</button></div>
+    </form>
   </section></div>;
 }
 
@@ -430,3 +560,4 @@ function downloadCsv(rows: ReturnType<typeof monthlySeries>) {
   const blob = new Blob(["\ufeff", content], { type: "text/csv;charset=utf-8;" }); const href = URL.createObjectURL(blob);
   const anchor = document.createElement("a"); anchor.href = href; anchor.download = "alhuda-monthly-report.csv"; anchor.click(); URL.revokeObjectURL(href);
 }
+

@@ -3,6 +3,7 @@ import type { Asset, Booking, Expense, Settings, Transfer } from "./types";
 export const number = (value: unknown) => (typeof value === "number" ? value : Number(value) || 0);
 export const bookingCollected = (booking: Booking) => {
   if (booking.status === "Cancelled") return 0;
+  if (typeof booking.paid_amount === "number") return Math.max(0, booking.paid_amount);
   if (booking.status === "Completed") return number(booking.booking_value);
   return number(booking.deposit_amount);
 };
