@@ -1,4 +1,4 @@
-import type { Account, AdCampaign, Asset, Booking, BookingPayment, EmployeeAdvance, Expense, PayrollPayment, PayrollRun, Transfer } from "@/lib/types";
+import type { Account, AdCampaign, Asset, Booking, BookingCostPayment, BookingPayment, EmployeeAdvance, Expense, PayrollPayment, PayrollRun, Transfer } from "@/lib/types";
 import { assetCost, bookingCollected, bookingCost, number } from "@/lib/calculations";
 import { createClient } from "@/lib/supabase/client";
 
@@ -154,13 +154,15 @@ export async function postBookingRevenueJournal(supabase: Supabase, workspaceId:
 export async function postBookingCostJournal(supabase: Supabase, workspaceId: string, accounts: Account[], booking: Booking) {
   const cost = bookingCost(booking);
   if (!cost) return;
-  const method = booking.cost_payment_method;
-  const cash = method === "Cash" ? cost : 0;
-  const card = method === "Card" ? cost : 0;
-  const bank = method === "Bank" ? cost : 0;
   await postSourceJournal(supabase, workspaceId, accounts, "booking_cost", booking.id, booking.event_date, `تكاليف تنفيذ الحجز · ${booking.client_name}`, [
-    debit(accounts, "5000", cost, booking.client_name), ...paymentChannels(accounts, cash, card, bank, "credit", booking.client_name),
-    credit(accounts, "2000", method ? 0 : cost, "تكاليف مستحقة"),
+    debit(accounts, "5000", cost, booking.client_name), credit(accounts, "2000", cost, "تكاليف مستحقة للمورد"),
+  ]);
+}
+
+export async function postBookingCostPaymentJournal(supabase: Supabase, workspaceId: string, accounts: Account[], booking: Booking, payment: BookingCostPayment) {
+  await postSourceJournal(supabase, workspaceId, accounts, "booking_cost_payment", payment.id, payment.payment_date, `سداد ${payment.cost_type} · ${booking.client_name}`, [
+    debit(accounts, "2000", number(payment.amount), booking.client_name),
+    ...paymentChannels(accounts, payment.cash_amount, payment.card_amount, payment.bank_amount, "credit", booking.client_name),
   ]);
 }
 

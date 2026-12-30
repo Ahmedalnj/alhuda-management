@@ -77,10 +77,15 @@ export type Transfer = {
 };
 
 export type Settings = { workspace_id: string; opening_cash: number; opening_bank: number };
+export type CustomCategory = { id: string; workspace_id: string; group_key: "expense_type" | "asset_category" | "ad_platform"; name: string; created_at: string };
 
 export type BookingPayment = {
   id: string; workspace_id: string; booking_id: string; payment_date: string;
   direction: "received" | "refund"; cash_amount: number; card_amount: number; bank_amount: number; notes: string | null;
+};
+export type BookingCostPayment = {
+  id: string; workspace_id: string; booking_id: string; cost_type: "transport" | "printing" | "additional";
+  payment_date: string; amount: number; cash_amount: number; card_amount: number; bank_amount: number; notes: string | null;
 };
 export type AdCampaign = {
   id: string; workspace_id: string; name: string; platform: string;

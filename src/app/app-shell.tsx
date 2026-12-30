@@ -11,10 +11,10 @@ import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer,
   Tooltip, XAxis, YAxis,
 } from "recharts";
-import { assetCategories, expenseTypes, transferTypes, type Account, type AdCampaign, type Asset, type Booking, type BookingPayment, type Employee, type EmployeeAdvance, type Expense, type JournalEntry, type JournalLine, type PayrollPayment, type PayrollRun, type Settings, type Transfer } from "@/lib/types";
+import { assetCategories, expenseTypes, transferTypes, type Account, type AdCampaign, type Asset, type Booking, type BookingCostPayment, type BookingPayment, type CustomCategory, type Employee, type EmployeeAdvance, type Expense, type JournalEntry, type JournalLine, type PayrollPayment, type PayrollRun, type Settings, type Transfer } from "@/lib/types";
 import { assetCost, bookingCollected, bookingCost, currency, formatDate, monthlySeries, number, summarize } from "@/lib/calculations";
 import { createClient } from "@/lib/supabase/client";
-import { postAssetJournal, postBookingCostJournal, postBookingPaymentJournal, postBookingRevenueJournal, postExpenseJournal, postTransferJournal, reverseSourceJournal } from "@/lib/accounting";
+import { postAssetJournal, postBookingCostJournal, postBookingRevenueJournal, postExpenseJournal, postTransferJournal, reverseSourceJournal } from "@/lib/accounting";
 import { AccountingPage, AdsPage, BookingDetailsDialog, CustomersPage, EmployeesPage } from "@/app/operations-pages";
 
 type ModuleKey = "dashboard" | "bookings" | "customers" | "ads" | "employees" | "expenses" | "assets" | "transfers" | "accounting" | "reports" | "settings";
@@ -49,6 +49,8 @@ export function AppShell({ email }: { email: string }) {
   const [transfers, setTransfers] = useState<Transfer[]>([]);
   const [campaigns, setCampaigns] = useState<AdCampaign[]>([]);
   const [bookingPayments, setBookingPayments] = useState<BookingPayment[]>([]);
+  const [bookingCostPayments, setBookingCostPayments] = useState<BookingCostPayment[]>([]);
+  const [customCategories, setCustomCategories] = useState<CustomCategory[]>([]);
   const [employees, setEmployees] = useState<Employee[]>([]);
   const [employeeAdvances, setEmployeeAdvances] = useState<EmployeeAdvance[]>([]);
   const [payrollRuns, setPayrollRuns] = useState<PayrollRun[]>([]);
@@ -71,7 +73,7 @@ export function AppShell({ email }: { email: string }) {
 
   const refresh = useCallback(async () => {
     setLoading(true); setError("");
-    const [memberResult, bookingResult, expenseResult, assetResult, transferResult, campaignResult, paymentResult, employeeResult, advanceResult, payrollResult, payrollPaymentResult, deductionResult, accountResult, entryResult, lineResult] = await Promise.all([
+    const [memberResult, bookingResult, expenseResult, assetResult, transferResult, campaignResult, paymentResult, costPaymentResult, categoryResult, employeeResult, advanceResult, payrollResult, payrollPaymentResult, deductionResult, accountResult, entryResult, lineResult] = await Promise.all([
       supabase.from("workspace_members").select("workspace_id, workspaces(name)").limit(1).maybeSingle(),
       supabase.from("bookings").select("*").order("event_date", { ascending: false }).limit(1000),
       supabase.from("expenses").select("*").order("expense_date", { ascending: false }).limit(1000),
@@ -79,6 +81,8 @@ export function AppShell({ email }: { email: string }) {
       supabase.from("transfers").select("*").order("transfer_date", { ascending: false }).limit(1000),
       supabase.from("ad_campaigns").select("*").order("starts_on", { ascending: false }).limit(1000),
       supabase.from("booking_payments").select("*").order("payment_date", { ascending: false }).limit(3000),
+      supabase.from("booking_cost_payments").select("*").order("payment_date", { ascending: false }).limit(5000),
+      supabase.from("custom_categories").select("*").order("name").limit(1000),
       supabase.from("employees").select("*").order("full_name").limit(1000),
       supabase.from("employee_advances").select("*").order("advance_date", { ascending: false }).limit(3000),
       supabase.from("payroll_runs").select("*").order("period_month", { ascending: false }).limit(3000),
@@ -88,7 +92,7 @@ export function AppShell({ email }: { email: string }) {
       supabase.from("journal_entries").select("*").order("entry_date", { ascending: false }).limit(5000),
       supabase.from("journal_lines").select("*").limit(20000),
     ]);
-    const failure = [memberResult.error, bookingResult.error, expenseResult.error, assetResult.error, transferResult.error, campaignResult.error, paymentResult.error, employeeResult.error, advanceResult.error, payrollResult.error, payrollPaymentResult.error, deductionResult.error, accountResult.error, entryResult.error, lineResult.error].find(Boolean);
+    const failure = [memberResult.error, bookingResult.error, expenseResult.error, assetResult.error, transferResult.error, campaignResult.error, paymentResult.error, costPaymentResult.error, categoryResult.error, employeeResult.error, advanceResult.error, payrollResult.error, payrollPaymentResult.error, deductionResult.error, accountResult.error, entryResult.error, lineResult.error].find(Boolean);
     if (failure) { setError(failure.message); setLoading(false); return; }
     const member = memberResult.data as unknown as { workspace_id: string; workspaces: { name: string } | null } | null;
     if (!member?.workspace_id) { setError("لم يتم العثور على مساحة عمل لهذا الحساب. راجع إعداد قاعدة البيانات في README."); setLoading(false); return; }
@@ -108,6 +112,8 @@ export function AppShell({ email }: { email: string }) {
     setTransfers((transferResult.data || []) as Transfer[]);
     setCampaigns((campaignResult.data || []) as AdCampaign[]);
     setBookingPayments(paymentRows);
+    setBookingCostPayments((costPaymentResult.data || []) as BookingCostPayment[]);
+    setCustomCategories((categoryResult.data || []) as CustomCategory[]);
     setEmployees((employeeResult.data || []) as Employee[]);
     setEmployeeAdvances((advanceResult.data || []) as EmployeeAdvance[]);
     setPayrollRuns((payrollResult.data || []) as PayrollRun[]);
@@ -140,7 +146,16 @@ export function AppShell({ email }: { email: string }) {
 
   async function saveRecord(module: "bookings" | "expenses" | "assets" | "transfers", rowId: string | undefined, form: Record<string, string>) {
     setSaving(true); setError("");
-    const schema = fieldsFor(module, bookings, campaigns);
+    if (module === "bookings" && rowId) {
+      const old = modal?.row as Booking | undefined;
+      const limits = { transport: Number(form.transport_cost || 0), printing: Number(form.printing_cost || 0), additional: Number(form.additional_cost || 0) };
+      const labels = { transport: "النقل والتوصيل", printing: "الطباعة", additional: "التكاليف الإضافية" };
+      for (const [type, limit] of Object.entries(limits) as [BookingCostPayment["cost_type"], number][]) {
+        const paid = bookingCostPayments.filter((payment) => payment.booking_id === old?.id && payment.cost_type === type).reduce((sum, payment) => sum + number(payment.amount), 0);
+        if (limit + 0.009 < paid) { setError(`لا يمكن تخفيض ${labels[type]} عن المبلغ المسدد (${currency(paid)}).`); setSaving(false); return false; }
+      }
+    }
+    const schema = fieldsFor(module, bookings, campaigns, customCategories);
     const payload: Record<string, unknown> = { workspace_id: workspaceId };
     for (const field of schema) {
       const raw = form[field.key] ?? "";
@@ -170,34 +185,14 @@ export function AppShell({ email }: { email: string }) {
       if (module === "transfers") await postTransferJournal(supabase, workspaceId, accounts, saved as Transfer);
       if (module === "bookings") {
         const booking = saved as Booking;
-        const oldDeposit = rowId ? number((modal?.row as Booking | undefined)?.deposit_amount) : 0;
-        const newDeposit = number(booking.deposit_amount);
-        const depositDelta = newDeposit - oldDeposit;
-        if (Math.abs(depositDelta) > 0.009) {
-          const method = depositDelta > 0 ? booking.deposit_payment_method : (modal?.row as Booking | undefined)?.deposit_payment_method;
-          const amount = Math.abs(depositDelta);
-          const payment = {
-            workspace_id: workspaceId, booking_id: booking.id, payment_date: booking.deposit_date || new Date().toISOString().slice(0, 10),
-            direction: depositDelta > 0 ? "received" : "refund", cash_amount: method === "Cash" ? amount : 0,
-            card_amount: method === "Card" ? amount : 0, bank_amount: method === "Bank" ? amount : 0,
-            notes: depositDelta > 0 ? "عربون الحجز" : "تعديل قيمة العربون",
-          };
-          if (!method) throw new Error("اختر طريقة دفع العربون قبل تسجيل مبلغ العربون.");
-          const { data: paymentRow, error: paymentError } = await supabase.from("booking_payments").insert(payment as never).select("*").single();
-          if (paymentError) throw paymentError;
-          await postBookingPaymentJournal(supabase, workspaceId, accounts, booking, paymentRow as BookingPayment);
-        }
         const updatedPayments = bookingPayments.filter((payment) => payment.booking_id === booking.id);
-        if (Math.abs(depositDelta) > 0.009) {
-          const recentPayment = (await supabase.from("booking_payments").select("*").eq("booking_id", booking.id).order("created_at", { ascending: false }).limit(1).maybeSingle()).data as BookingPayment | null;
-          if (recentPayment) updatedPayments.push(recentPayment);
-        }
         if (booking.status === "Completed") {
           await postBookingRevenueJournal(supabase, workspaceId, accounts, booking, updatedPayments);
-          if (bookingCost(booking) > 0) await postBookingCostJournal(supabase, workspaceId, accounts, booking);
-          else await reverseSourceJournal(supabase, workspaceId, "booking_cost", booking.id, `تكاليف الحجز · ${booking.client_name}`);
-        } else if (rowId && (modal?.row as Booking | undefined)?.status === "Completed") {
+        } else if (booking.status === "Cancelled") {
           await reverseSourceJournal(supabase, workspaceId, "booking_revenue", booking.id, `إيراد الحجز · ${booking.client_name}`);
+        }
+        if (bookingCost(booking) > 0) await postBookingCostJournal(supabase, workspaceId, accounts, booking);
+        else {
           await reverseSourceJournal(supabase, workspaceId, "booking_cost", booking.id, `تكاليف الحجز · ${booking.client_name}`);
         }
       }
@@ -213,6 +208,7 @@ export function AppShell({ email }: { email: string }) {
       if (module === "bookings") {
         const booking = bookings.find((item) => item.id === id);
         for (const payment of bookingPayments.filter((item) => item.booking_id === id)) await reverseSourceJournal(supabase, workspaceId, "booking_payment", payment.id, "حركة حجز محذوف");
+        for (const payment of bookingCostPayments.filter((item) => item.booking_id === id)) await reverseSourceJournal(supabase, workspaceId, "booking_cost_payment", payment.id, "دفعة تكلفة حجز محذوف");
         await reverseSourceJournal(supabase, workspaceId, "booking_revenue", id, "حجز محذوف");
         await reverseSourceJournal(supabase, workspaceId, "booking_cost", id, "حجز محذوف");
       } else await reverseSourceJournal(supabase, workspaceId, module === "expenses" ? "expense" : module === "assets" ? "asset" : "transfer", id, "سجل محذوف");
@@ -228,6 +224,18 @@ export function AppShell({ email }: { email: string }) {
     const { data, error: updateError } = await supabase.from("business_settings").upsert(values as never, { onConflict: "workspace_id" }).select().single();
     if (updateError) setError(updateError.message); else { setSettings(data as Settings); setToast("تم حفظ الأرصدة الافتتاحية"); }
     setSaving(false);
+  }
+
+  async function addCustomCategory(group_key: CustomCategory["group_key"], rawName: string) {
+    const name = rawName.trim(); if (!name) { setError("اكتب اسماً للنوع أولاً."); return; }
+    const { error: insertError } = await supabase.from("custom_categories").insert({ workspace_id: workspaceId, group_key, name } as never);
+    if (insertError) { setError(insertError.code === "23505" ? "هذا النوع موجود مسبقاً." : insertError.message); return; }
+    await refresh(); setToast("تمت إضافة النوع إلى القائمة");
+  }
+
+  async function deleteCustomCategory(id: string) {
+    const { error: deleteError } = await supabase.from("custom_categories").delete().eq("workspace_id", workspaceId).eq("id", id);
+    if (deleteError) setError(deleteError.message); else { await refresh(); setToast("تم حذف النوع المخصص"); }
   }
 
   const pageTitle = active === "dashboard" ? "نظرة عامة" : prettyModule[active];
@@ -268,11 +276,11 @@ export function AppShell({ email }: { email: string }) {
           {loading ? <div className="loading-state"><LoaderCircle className="spin" size={28} /><span>جارٍ تحميل بيانات مساحة عملك…</span></div> : <>
             {active === "dashboard" && <Dashboard stats={stats} bookings={bookings} expenses={expenses} assets={assets} transfers={transfers} monthly={monthly} onOpen={(key) => setActive(key)} />}
             {active === "reports" && <Reports monthly={monthly} bookings={bookings} expenses={expenses} />}
-            {active === "settings" && <SettingsPage settings={settings} onSave={saveSettings} saving={saving} />}
+            {active === "settings" && <SettingsPage settings={settings} categories={customCategories} onSave={saveSettings} onAddCategory={addCustomCategory} onDeleteCategory={deleteCustomCategory} saving={saving} />}
             {active === "customers" && <CustomersPage bookings={bookings} payments={bookingPayments} />}
-            {active === "ads" && <AdsPage workspaceId={workspaceId} campaigns={campaigns} expenses={expenses} onRefresh={refresh} onToast={setToast} onError={setError} />}
+            {active === "ads" && <AdsPage workspaceId={workspaceId} campaigns={campaigns} expenses={expenses} customPlatforms={customCategories.filter(item=>item.group_key==="ad_platform").map(item=>item.name)} onRefresh={refresh} onToast={setToast} onError={setError} />}
             {active === "employees" && <EmployeesPage workspaceId={workspaceId} employees={employees} advances={employeeAdvances} payrollRuns={payrollRuns} payrollPayments={payrollPayments} advanceDeductions={advanceDeductions} onRefresh={refresh} onToast={setToast} onError={setError} />}
-            {active === "accounting" && <AccountingPage workspaceId={workspaceId} accounts={accounts} entries={journalEntries} lines={journalLines} bookings={bookings} bookingPayments={bookingPayments} expenses={expenses} assets={assets} transfers={transfers} employees={employees} advances={employeeAdvances} payrollRuns={payrollRuns} payrollPayments={payrollPayments} onRefresh={refresh} onToast={setToast} onError={setError} />}
+            {active === "accounting" && <AccountingPage workspaceId={workspaceId} accounts={accounts} entries={journalEntries} lines={journalLines} bookings={bookings} bookingPayments={bookingPayments} bookingCostPayments={bookingCostPayments} expenses={expenses} assets={assets} transfers={transfers} employees={employees} advances={employeeAdvances} payrollRuns={payrollRuns} payrollPayments={payrollPayments} onRefresh={refresh} onToast={setToast} onError={setError} />}
             {["bookings", "expenses", "assets", "transfers"].includes(active) && <RecordsPage
               module={active as "bookings" | "expenses" | "assets" | "transfers"} rows={filteredRows} query={query} setQuery={setQuery}
               filter={filter} setFilter={setFilter} onAdd={() => setModal({ module: active as "bookings" | "expenses" | "assets" | "transfers" })}
@@ -282,8 +290,8 @@ export function AppShell({ email }: { email: string }) {
           </>}
         </div>
       </main>
-      {modal && <RecordModal module={modal.module} row={modal.row} bookings={bookings} campaigns={campaigns} saving={saving} onClose={() => setModal(null)} onSave={(form) => saveRecord(modal.module, modal.row?.id, form)} />}
-      {detailBookingId && bookings.some((item) => item.id === detailBookingId) && <BookingDetailsDialog booking={bookings.find((item) => item.id === detailBookingId)!} payments={bookingPayments.filter((item) => item.booking_id === detailBookingId)} expenses={expenses.filter((item) => item.linked_booking_id === detailBookingId)} campaigns={campaigns} accounts={accounts} onClose={() => setDetailBookingId(null)} onRefresh={refresh} onError={setError} onToast={setToast} />}
+      {modal && <RecordModal module={modal.module} row={modal.row} bookings={bookings} campaigns={campaigns} customCategories={customCategories} saving={saving} onClose={() => setModal(null)} onSave={(form) => saveRecord(modal.module, modal.row?.id, form)} />}
+      {detailBookingId && bookings.some((item) => item.id === detailBookingId) && <BookingDetailsDialog booking={bookings.find((item) => item.id === detailBookingId)!} payments={bookingPayments.filter((item) => item.booking_id === detailBookingId)} costPayments={bookingCostPayments.filter((item) => item.booking_id === detailBookingId)} expenses={expenses.filter((item) => item.linked_booking_id === detailBookingId)} campaigns={campaigns} accounts={accounts} onClose={() => setDetailBookingId(null)} onRefresh={refresh} onError={setError} onToast={setToast} />}
       {toast && <div className="toast"><Check size={17} />{toast}</div>}
     </div>
   );
@@ -460,36 +468,36 @@ function StatusBadge({ value }: { value: string }) {
   return <span className={`status-badge ${className}`}><i />{translated[value] || value}</span>;
 }
 
-function SettingsPage({ settings, onSave, saving }: { settings: Settings | null; onSave: (event: FormEvent<HTMLFormElement>) => void; saving: boolean }) {
+function SettingsPage({ settings, categories, onSave, onAddCategory, onDeleteCategory, saving }: { settings: Settings | null; categories: CustomCategory[]; onSave: (event: FormEvent<HTMLFormElement>) => void; onAddCategory: (group: CustomCategory["group_key"], name: string) => Promise<void>; onDeleteCategory: (id: string) => Promise<void>; saving: boolean }) {
   return <>
     <div className="welcome-row"><div><p className="eyebrow">Workspace configuration</p><h1>إعدادات النشاط</h1><p className="muted">أدخل أرصدة الكاش والمصرف كما كانت عند بدء استخدام النظام.</p></div></div>
     <section className="panel settings-panel"><div className="settings-icon"><BriefcaseBusiness size={22} /></div><h2>الأرصدة الافتتاحية</h2><p>تُستخدم مع الحركات المسجّلة لحساب الرصيد الحالي. لا تدخل الأرصدة الافتتاحية ضمن الأرباح.</p><form onSubmit={onSave} className="settings-form"><label>رصيد الكاش الافتتاحي <span>LYD</span><input name="opening_cash" type="number" step="0.01" min="0" defaultValue={settings?.opening_cash ?? 0} required /></label><label>رصيد المصرف الافتتاحي <span>LYD</span><input name="opening_bank" type="number" step="0.01" min="0" defaultValue={settings?.opening_bank ?? 0} required /></label><button className="primary-button" disabled={saving}>{saving ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />} حفظ التغييرات</button></form><div className="settings-note"><Sparkles size={17} /><span>الأصول تُسجّل كمشتريات رأسمالية: تقلّل السيولة ولا تدخل ضمن مصاريف الربح.</span></div></section>
+    <section className="panel records-panel mt-5"><div className="panel-head mb-4"><div><h2>أنواع القوائم</h2><small>أضف خياراتك الخاصة دون تعديل الكود.</small></div></div><div className="grid gap-5 lg:grid-cols-3"><CategorySettings title="أنواع المصروفات" group="expense_type" rows={categories.filter(c=>c.group_key==="expense_type")} onAdd={onAddCategory} onDelete={onDeleteCategory}/><CategorySettings title="فئات الأصول" group="asset_category" rows={categories.filter(c=>c.group_key==="asset_category")} onAdd={onAddCategory} onDelete={onDeleteCategory}/><CategorySettings title="منصات الإعلانات" group="ad_platform" rows={categories.filter(c=>c.group_key==="ad_platform")} onAdd={onAddCategory} onDelete={onDeleteCategory}/></div></section>
   </>;
 }
+
+function CategorySettings({title,group,rows,onAdd,onDelete}:{title:string;group:CustomCategory["group_key"];rows:CustomCategory[];onAdd:(group:CustomCategory["group_key"],name:string)=>Promise<void>;onDelete:(id:string)=>Promise<void>}){const [name,setName]=useState("");return <div className="rounded-xl border border-dashboard-line bg-white p-4"><h3 className="mb-3 font-semibold">{title}</h3><form className="mb-3 flex gap-2" onSubmit={async event=>{event.preventDefault();await onAdd(group,name);setName("")}}><input className="min-w-0 flex-1" value={name} onChange={event=>setName(event.target.value)} placeholder="أضف نوعاً جديداً"/><button className="primary-button" type="submit"><Plus size={15}/>إضافة</button></form>{rows.length?<ul className="grid gap-2">{rows.map(row=><li key={row.id} className="flex items-center justify-between rounded-md bg-dashboard-soft px-3 py-2 text-sm"><span>{row.name}</span><button className="row-actions" onClick={()=>void onDelete(row.id)} title="حذف النوع"><X size={15}/></button></li>)}</ul>:<p className="muted text-xs">لا توجد أنواع مخصصة بعد.</p>}</div>}
 
 function EmptyState({ title, text, onClick, button }: { title: string; text: string; onClick: () => void; button: string }) {
   return <div className="empty-state"><div className="empty-icon"><CalendarDays size={22} /></div><h3>{title}</h3><p>{text}</p><button className="secondary-button" onClick={onClick}><Plus size={16} />{button}</button></div>;
 }
 
-function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", bookings: Booking[], campaigns: AdCampaign[]): FieldSpec[] {
+function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", bookings: Booking[], campaigns: AdCampaign[], customCategories: CustomCategory[]): FieldSpec[] {
   if (module === "bookings") return [
     { key: "client_name", label: "اسم الزبون", type: "text", required: true }, { key: "phone", label: "رقم الهاتف", type: "text" },
     { key: "venue", label: "مكان المناسبة", type: "text" },
     { key: "event_date", label: "تاريخ المناسبة", type: "date", required: true }, { key: "booking_value", label: "قيمة الحجز (LYD)", type: "number", required: true, min: 0, step: 0.01 },
-    { key: "deposit_amount", label: "العربون (LYD)", type: "number", min: 0, step: 0.01 },
+    { key: "deposit_amount", label: "العربون المتفق عليه (LYD)", type: "number", min: 0, step: 0.01 },
     { key: "deposit_date", label: "تاريخ دفع العربون", type: "date" },
-    { key: "deposit_payment_method", label: "طريقة دفع العربون", type: "select", options: ["Cash", "Card", "Bank"] },
-    { key: "balance_payment_method", label: "طريقة دفع باقي المبلغ", type: "select", options: ["Cash", "Card", "Bank"] },
     { key: "transport_cost", label: "تكلفة التوصيل والنقل (LYD)", type: "number", min: 0, step: 0.01 },
     { key: "printing_cost", label: "تكلفة الطباعة (LYD)", type: "number", min: 0, step: 0.01 },
     { key: "additional_cost", label: "تكاليف إضافية (LYD)", type: "number", min: 0, step: 0.01 },
-    { key: "cost_payment_method", label: "طريقة دفع تكاليف التنفيذ", type: "select", options: ["Cash", "Card", "Bank"] },
     { key: "booking_items", label: "تفاصيل الحجز", type: "textarea" },
     { key: "status", label: "حالة الحجز", type: "select", required: true, options: ["Pending", "Confirmed", "Completed", "Cancelled"] },
     { key: "notes", label: "ملاحظات", type: "textarea" },
   ];
   if (module === "expenses") return [
-    { key: "expense_date", label: "التاريخ", type: "date", required: true }, { key: "expense_type", label: "نوع المصروف", type: "select", required: true, options: expenseTypes },
+    { key: "expense_date", label: "التاريخ", type: "date", required: true }, { key: "expense_type", label: "نوع المصروف", type: "select", required: true, options: [...expenseTypes, ...customCategories.filter(item=>item.group_key==="expense_type").map(item=>item.name)] },
     { key: "description", label: "وصف المصروف", type: "text", required: true }, { key: "amount", label: "المبلغ (LYD)", type: "number", required: true, min: 0, step: 0.01 },
     { key: "cash_paid", label: "المدفوع نقداً", type: "number", min: 0, step: 0.01 },
     { key: "card_paid", label: "المدفوع بالبطاقة", type: "number", min: 0, step: 0.01 },
@@ -499,7 +507,7 @@ function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", boo
     { key: "notes", label: "ملاحظات", type: "textarea" },
   ];
   if (module === "assets") return [
-    { key: "name", label: "اسم الأصل", type: "text", required: true }, { key: "category", label: "الفئة", type: "select", required: true, options: assetCategories },
+    { key: "name", label: "اسم الأصل", type: "text", required: true }, { key: "category", label: "الفئة", type: "select", required: true, options: [...assetCategories, ...customCategories.filter(item=>item.group_key==="asset_category").map(item=>item.name)] },
     { key: "quantity", label: "الكمية", type: "number", required: true, min: 1, step: 1 }, { key: "unit_cost", label: "تكلفة الوحدة (LYD)", type: "number", required: true, min: 0, step: 0.01 },
     { key: "purchase_date", label: "تاريخ الشراء", type: "date", required: true },
     { key: "cash_paid", label: "المدفوع نقداً", type: "number", min: 0, step: 0.01 },
@@ -515,10 +523,10 @@ function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", boo
   ];
 }
 
-function RecordModal({ module, row, bookings, campaigns, saving, onClose, onSave }: {
-  module: "bookings" | "expenses" | "assets" | "transfers"; row?: RecordRow; bookings: Booking[]; campaigns: AdCampaign[]; saving: boolean; onClose: () => void; onSave: (form: Record<string, string>) => Promise<boolean>;
+function RecordModal({ module, row, bookings, campaigns, customCategories, saving, onClose, onSave }: {
+  module: "bookings" | "expenses" | "assets" | "transfers"; row?: RecordRow; bookings: Booking[]; campaigns: AdCampaign[]; customCategories: CustomCategory[]; saving: boolean; onClose: () => void; onSave: (form: Record<string, string>) => Promise<boolean>;
 }) {
-  const fields = fieldsFor(module, bookings, campaigns);
+  const fields = fieldsFor(module, bookings, campaigns, customCategories);
   const record = row as unknown as Record<string, unknown> | undefined;
   const defaultDate = new Date().toISOString().slice(0, 10);
   const initial = Object.fromEntries(fields.map((field) => {

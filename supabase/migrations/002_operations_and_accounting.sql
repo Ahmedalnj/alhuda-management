@@ -52,12 +52,45 @@ create table if not exists public.booking_payments (
   check (cash_amount+card_amount+bank_amount > 0),
   unique (workspace_id,id)
 );
+create table if not exists public.booking_cost_payments (
+  id uuid primary key default gen_random_uuid(),
+  workspace_id uuid not null references public.workspaces(id) on delete cascade,
+  booking_id uuid not null references public.bookings(id) on delete cascade,
+  cost_type text not null check (cost_type in ('transport','printing','additional')),
+  payment_date date not null default current_date,
+  amount numeric(14,2) not null check (amount > 0),
+  cash_amount numeric(14,2) not null default 0 check (cash_amount >= 0),
+  card_amount numeric(14,2) not null default 0 check (card_amount >= 0),
+  bank_amount numeric(14,2) not null default 0 check (bank_amount >= 0),
+  notes text,
+  created_at timestamptz not null default now(),
+  check (cash_amount+card_amount+bank_amount=amount),
+  unique (workspace_id,id)
+);
 insert into public.booking_payments(workspace_id,booking_id,payment_date,direction,cash_amount,bank_amount,notes)
 select workspace_id,id,coalesce(deposit_date,created_at::date),'received',
        case when deposit_payment_method='Cash' then deposit_amount else 0 end,
        case when deposit_payment_method='Bank' then deposit_amount else 0 end,
        'ترحيل العربون السابق إلى سجل الدفعات'
 from public.bookings where deposit_amount > 0 on conflict do nothing;
+insert into public.booking_cost_payments(workspace_id,booking_id,cost_type,payment_date,amount,cash_amount,card_amount,bank_amount,notes)
+select workspace_id,id,'transport',event_date,transport_cost,
+       case when cost_payment_method='Cash' then transport_cost else 0 end,
+       case when cost_payment_method='Card' then transport_cost else 0 end,
+       case when cost_payment_method='Bank' then transport_cost else 0 end,'ترحيل تكلفة النقل المسددة سابقاً'
+from public.bookings where transport_cost>0 and cost_payment_method is not null
+union all
+select workspace_id,id,'printing',event_date,printing_cost,
+       case when cost_payment_method='Cash' then printing_cost else 0 end,
+       case when cost_payment_method='Card' then printing_cost else 0 end,
+       case when cost_payment_method='Bank' then printing_cost else 0 end,'ترحيل تكلفة الطباعة المسددة سابقاً'
+from public.bookings where printing_cost>0 and cost_payment_method is not null
+union all
+select workspace_id,id,'additional',event_date,additional_cost,
+       case when cost_payment_method='Cash' then additional_cost else 0 end,
+       case when cost_payment_method='Card' then additional_cost else 0 end,
+       case when cost_payment_method='Bank' then additional_cost else 0 end,'ترحيل التكاليف الإضافية المسددة سابقاً'
+from public.bookings where additional_cost>0 and cost_payment_method is not null;
 
 create table if not exists public.employees (
   id uuid primary key default gen_random_uuid(),
@@ -177,6 +210,7 @@ create table if not exists public.accounting_periods (
 create index if not exists bookings_workspace_venue_date_idx on public.bookings(workspace_id,event_date,venue);
 create index if not exists ad_campaigns_workspace_status_idx on public.ad_campaigns(workspace_id,status,starts_on,ends_on);
 create index if not exists booking_payments_workspace_booking_idx on public.booking_payments(workspace_id,booking_id,payment_date);
+create index if not exists booking_cost_payments_workspace_booking_idx on public.booking_cost_payments(workspace_id,booking_id,payment_date);
 create index if not exists employees_workspace_status_idx on public.employees(workspace_id,status,full_name);
 create index if not exists payroll_runs_workspace_period_idx on public.payroll_runs(workspace_id,period_month desc);
 create index if not exists journal_entries_workspace_date_idx on public.journal_entries(workspace_id,entry_date desc);
@@ -225,7 +259,7 @@ begin
   elsif tg_table_name='expenses' then
     if new.ad_campaign_id is null then return new; end if;
     select workspace_id into target_workspace from public.ad_campaigns where id=new.ad_campaign_id;
-  elsif tg_table_name='booking_payments' then select workspace_id into target_workspace from public.bookings where id=new.booking_id;
+  elsif tg_table_name in ('booking_payments','booking_cost_payments') then select workspace_id into target_workspace from public.bookings where id=new.booking_id;
   elsif tg_table_name in ('employee_advances','payroll_runs') then select workspace_id into target_workspace from public.employees where id=new.employee_id;
   elsif tg_table_name='payroll_payments' then select workspace_id into target_workspace from public.payroll_runs where id=new.payroll_run_id;
   elsif tg_table_name='advance_deductions' then select workspace_id into target_workspace from public.employee_advances where id=new.advance_id;
@@ -243,6 +277,7 @@ begin
 end;
 $$;
 create trigger booking_payments_workspace_check before insert or update on public.booking_payments for each row execute procedure public.assert_workspace_relation();
+create trigger booking_cost_payments_workspace_check before insert or update on public.booking_cost_payments for each row execute procedure public.assert_workspace_relation();
 create trigger bookings_campaign_workspace_check before insert or update on public.bookings for each row execute procedure public.assert_workspace_relation();
 create trigger expenses_campaign_workspace_check before insert or update on public.expenses for each row execute procedure public.assert_workspace_relation();
 create trigger employee_advances_workspace_check before insert or update on public.employee_advances for each row execute procedure public.assert_workspace_relation();
@@ -323,9 +358,10 @@ $$;
 revoke all on function public.post_journal_entry(uuid),public.close_accounting_period(uuid),public.reverse_journal_entry(uuid,date,text) from public,anon;
 grant execute on function public.post_journal_entry(uuid),public.close_accounting_period(uuid),public.reverse_journal_entry(uuid,date,text) to authenticated;
 
-grant select,insert,update,delete on public.ad_campaigns,public.booking_payments,public.employees,public.employee_advances,public.payroll_runs,public.payroll_payments,public.advance_deductions,public.accounts,public.journal_entries,public.journal_lines,public.accounting_periods to authenticated;
+grant select,insert,update,delete on public.ad_campaigns,public.booking_payments,public.booking_cost_payments,public.employees,public.employee_advances,public.payroll_runs,public.payroll_payments,public.advance_deductions,public.accounts,public.journal_entries,public.journal_lines,public.accounting_periods to authenticated;
 alter table public.ad_campaigns enable row level security;
 alter table public.booking_payments enable row level security;
+alter table public.booking_cost_payments enable row level security;
 alter table public.employees enable row level security;
 alter table public.employee_advances enable row level security;
 alter table public.payroll_runs enable row level security;
@@ -338,6 +374,7 @@ alter table public.accounting_periods enable row level security;
 
 create policy "Members manage ad campaigns" on public.ad_campaigns for all to authenticated using((select public.is_workspace_member(workspace_id))) with check((select public.is_workspace_member(workspace_id)));
 create policy "Members manage booking payments" on public.booking_payments for all to authenticated using((select public.is_workspace_member(workspace_id))) with check((select public.is_workspace_member(workspace_id)));
+create policy "Members manage booking cost payments" on public.booking_cost_payments for all to authenticated using((select public.is_workspace_member(workspace_id))) with check((select public.is_workspace_member(workspace_id)));
 create policy "Members manage employees" on public.employees for all to authenticated using((select public.is_workspace_member(workspace_id))) with check((select public.is_workspace_member(workspace_id)));
 create policy "Members manage advances" on public.employee_advances for all to authenticated using((select public.is_workspace_member(workspace_id))) with check((select public.is_workspace_member(workspace_id)));
 create policy "Members manage payroll runs" on public.payroll_runs for all to authenticated using((select public.is_workspace_member(workspace_id))) with check((select public.is_workspace_member(workspace_id)));
