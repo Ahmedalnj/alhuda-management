@@ -14,7 +14,7 @@ import {
 import { assetCategories, expenseTypes, transferTypes, type Account, type AdCampaign, type Asset, type Booking, type BookingPayment, type Employee, type EmployeeAdvance, type Expense, type JournalEntry, type JournalLine, type PayrollPayment, type PayrollRun, type Settings, type Transfer } from "@/lib/types";
 import { assetCost, bookingCollected, bookingCost, currency, formatDate, monthlySeries, number, summarize } from "@/lib/calculations";
 import { createClient } from "@/lib/supabase/client";
-import { postAssetJournal, postBookingCostJournal, postBookingRevenueJournal, postExpenseJournal, postTransferJournal, reverseSourceJournal } from "@/lib/accounting";
+import { postAssetJournal, postBookingCostJournal, postBookingPaymentJournal, postBookingRevenueJournal, postExpenseJournal, postTransferJournal, reverseSourceJournal } from "@/lib/accounting";
 import { AccountingPage, AdsPage, BookingDetailsDialog, CustomersPage, EmployeesPage } from "@/app/operations-pages";
 
 type ModuleKey = "dashboard" | "bookings" | "customers" | "ads" | "employees" | "expenses" | "assets" | "transfers" | "accounting" | "reports" | "settings";
@@ -170,9 +170,32 @@ export function AppShell({ email }: { email: string }) {
       if (module === "transfers") await postTransferJournal(supabase, workspaceId, accounts, saved as Transfer);
       if (module === "bookings") {
         const booking = saved as Booking;
+        const oldDeposit = rowId ? number((modal?.row as Booking | undefined)?.deposit_amount) : 0;
+        const newDeposit = number(booking.deposit_amount);
+        const depositDelta = newDeposit - oldDeposit;
+        if (Math.abs(depositDelta) > 0.009) {
+          const method = depositDelta > 0 ? booking.deposit_payment_method : (modal?.row as Booking | undefined)?.deposit_payment_method;
+          const amount = Math.abs(depositDelta);
+          const payment = {
+            workspace_id: workspaceId, booking_id: booking.id, payment_date: booking.deposit_date || new Date().toISOString().slice(0, 10),
+            direction: depositDelta > 0 ? "received" : "refund", cash_amount: method === "Cash" ? amount : 0,
+            card_amount: method === "Card" ? amount : 0, bank_amount: method === "Bank" ? amount : 0,
+            notes: depositDelta > 0 ? "عربون الحجز" : "تعديل قيمة العربون",
+          };
+          if (!method) throw new Error("اختر طريقة دفع العربون قبل تسجيل مبلغ العربون.");
+          const { data: paymentRow, error: paymentError } = await supabase.from("booking_payments").insert(payment as never).select("*").single();
+          if (paymentError) throw paymentError;
+          await postBookingPaymentJournal(supabase, workspaceId, accounts, booking, paymentRow as BookingPayment);
+        }
+        const updatedPayments = bookingPayments.filter((payment) => payment.booking_id === booking.id);
+        if (Math.abs(depositDelta) > 0.009) {
+          const recentPayment = (await supabase.from("booking_payments").select("*").eq("booking_id", booking.id).order("created_at", { ascending: false }).limit(1).maybeSingle()).data as BookingPayment | null;
+          if (recentPayment) updatedPayments.push(recentPayment);
+        }
         if (booking.status === "Completed") {
-          await postBookingRevenueJournal(supabase, workspaceId, accounts, booking, bookingPayments.filter((payment) => payment.booking_id === booking.id));
+          await postBookingRevenueJournal(supabase, workspaceId, accounts, booking, updatedPayments);
           if (bookingCost(booking) > 0) await postBookingCostJournal(supabase, workspaceId, accounts, booking);
+          else await reverseSourceJournal(supabase, workspaceId, "booking_cost", booking.id, `تكاليف الحجز · ${booking.client_name}`);
         } else if (rowId && (modal?.row as Booking | undefined)?.status === "Completed") {
           await reverseSourceJournal(supabase, workspaceId, "booking_revenue", booking.id, `إيراد الحجز · ${booking.client_name}`);
           await reverseSourceJournal(supabase, workspaceId, "booking_cost", booking.id, `تكاليف الحجز · ${booking.client_name}`);
@@ -453,6 +476,14 @@ function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", boo
     { key: "client_name", label: "اسم الزبون", type: "text", required: true }, { key: "phone", label: "رقم الهاتف", type: "text" },
     { key: "venue", label: "مكان المناسبة", type: "text" },
     { key: "event_date", label: "تاريخ المناسبة", type: "date", required: true }, { key: "booking_value", label: "قيمة الحجز (LYD)", type: "number", required: true, min: 0, step: 0.01 },
+    { key: "deposit_amount", label: "العربون (LYD)", type: "number", min: 0, step: 0.01 },
+    { key: "deposit_date", label: "تاريخ دفع العربون", type: "date" },
+    { key: "deposit_payment_method", label: "طريقة دفع العربون", type: "select", options: ["Cash", "Card", "Bank"] },
+    { key: "balance_payment_method", label: "طريقة دفع باقي المبلغ", type: "select", options: ["Cash", "Card", "Bank"] },
+    { key: "transport_cost", label: "تكلفة التوصيل والنقل (LYD)", type: "number", min: 0, step: 0.01 },
+    { key: "printing_cost", label: "تكلفة الطباعة (LYD)", type: "number", min: 0, step: 0.01 },
+    { key: "additional_cost", label: "تكاليف إضافية (LYD)", type: "number", min: 0, step: 0.01 },
+    { key: "cost_payment_method", label: "طريقة دفع تكاليف التنفيذ", type: "select", options: ["Cash", "Card", "Bank"] },
     { key: "booking_items", label: "تفاصيل الحجز", type: "textarea" },
     { key: "status", label: "حالة الحجز", type: "select", required: true, options: ["Pending", "Confirmed", "Completed", "Cancelled"] },
     { key: "notes", label: "ملاحظات", type: "textarea" },
@@ -495,6 +526,7 @@ function RecordModal({ module, row, bookings, campaigns, saving, onClose, onSave
     if (field.type === "date") return [field.key, typeof value === "string" ? value.slice(0, 10) : defaultDate];
     if (field.key === "status" && value == null) return [field.key, module === "bookings" ? "Pending" : "Available"];
     if (field.key === "quantity" && value == null) return [field.key, "1"];
+    if (field.type === "select" && value == null) return [field.key, ""];
     if (field.type === "number") return [field.key, value == null ? "0" : String(value)];
     if (field.key === "linked_booking_id" && value) { const linked = bookings.find((item) => item.id === value); return [field.key, linked ? `${linked.id}::${linked.client_name} · ${linked.event_date}` : ""]; }
     if (field.key === "ad_campaign_id" && value) { const campaign = campaigns.find((item) => item.id === value); return [field.key, campaign ? `${campaign.id}::${campaign.name}` : ""]; }

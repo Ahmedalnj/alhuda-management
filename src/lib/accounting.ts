@@ -130,11 +130,10 @@ export async function postTransferJournal(supabase: Supabase, workspaceId: strin
 
 export async function postBookingPaymentJournal(supabase: Supabase, workspaceId: string, accounts: Account[], booking: Booking, payment: BookingPayment) {
   const amount = number(payment.cash_amount) + number(payment.card_amount) + number(payment.bank_amount);
-  const completed = booking.status === "Completed";
   const methodLines = paymentChannels(accounts, payment.cash_amount, payment.card_amount, payment.bank_amount, payment.direction === "received" ? "debit" : "credit", booking.client_name);
   const lines = payment.direction === "received"
-    ? [...methodLines, credit(accounts, completed ? "1100" : "2100", amount, booking.client_name)]
-    : [debit(accounts, completed ? "4000" : "2100", amount, `استرداد · ${booking.client_name}`), ...paymentChannels(accounts, payment.cash_amount, payment.card_amount, payment.bank_amount, "credit", booking.client_name)];
+    ? [...methodLines, credit(accounts, "2100", amount, booking.client_name)]
+    : [debit(accounts, booking.status === "Completed" ? "4000" : "2100", amount, `استرداد · ${booking.client_name}`), ...paymentChannels(accounts, payment.cash_amount, payment.card_amount, payment.bank_amount, "credit", booking.client_name)];
   await postSourceJournal(supabase, workspaceId, accounts, "booking_payment", payment.id, payment.payment_date, `${payment.direction === "refund" ? "استرداد دفعة" : "تحصيل دفعة"} · ${booking.client_name}`, lines);
 }
 
@@ -157,9 +156,10 @@ export async function postBookingCostJournal(supabase: Supabase, workspaceId: st
   if (!cost) return;
   const method = booking.cost_payment_method;
   const cash = method === "Cash" ? cost : 0;
+  const card = method === "Card" ? cost : 0;
   const bank = method === "Bank" ? cost : 0;
   await postSourceJournal(supabase, workspaceId, accounts, "booking_cost", booking.id, booking.event_date, `تكاليف تنفيذ الحجز · ${booking.client_name}`, [
-    debit(accounts, "5000", cost, booking.client_name), ...paymentChannels(accounts, cash, 0, bank, "credit", booking.client_name),
+    debit(accounts, "5000", cost, booking.client_name), ...paymentChannels(accounts, cash, card, bank, "credit", booking.client_name),
     credit(accounts, "2000", method ? 0 : cost, "تكاليف مستحقة"),
   ]);
 }

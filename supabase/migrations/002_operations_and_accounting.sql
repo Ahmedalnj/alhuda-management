@@ -219,8 +219,12 @@ create or replace function public.assert_workspace_relation()
 returns trigger language plpgsql set search_path = '' as $$
 declare target_workspace uuid;
 begin
-  if tg_table_name='bookings' and new.ad_campaign_id is not null then select workspace_id into target_workspace from public.ad_campaigns where id=new.ad_campaign_id;
-  elsif tg_table_name='expenses' and new.ad_campaign_id is not null then select workspace_id into target_workspace from public.ad_campaigns where id=new.ad_campaign_id;
+  if tg_table_name='bookings' then
+    if new.ad_campaign_id is null then return new; end if;
+    select workspace_id into target_workspace from public.ad_campaigns where id=new.ad_campaign_id;
+  elsif tg_table_name='expenses' then
+    if new.ad_campaign_id is null then return new; end if;
+    select workspace_id into target_workspace from public.ad_campaigns where id=new.ad_campaign_id;
   elsif tg_table_name='booking_payments' then select workspace_id into target_workspace from public.bookings where id=new.booking_id;
   elsif tg_table_name in ('employee_advances','payroll_runs') then select workspace_id into target_workspace from public.employees where id=new.employee_id;
   elsif tg_table_name='payroll_payments' then select workspace_id into target_workspace from public.payroll_runs where id=new.payroll_run_id;
