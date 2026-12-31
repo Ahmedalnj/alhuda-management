@@ -77,5 +77,8 @@ export function monthlySeries(bookings: Booking[], expenses: Expense[], start = 
   });
 }
 
-export const currency = (value: number) => new Intl.NumberFormat("en-LY", { style: "currency", currency: "LYD", maximumFractionDigits: 0 }).format(number(value));
-export const formatDate = (value?: string | null) => value ? new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric" }).format(new Date(`${value.slice(0, 10)}T12:00:00`)) : "—";
+// Building an Intl formatter is far more expensive than using one, so share them.
+const currencyFormatter = new Intl.NumberFormat("en-LY", { style: "currency", currency: "LYD", maximumFractionDigits: 0 });
+const dateFormatter = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+export const currency = (value: number) => currencyFormatter.format(number(value));
+export const formatDate = (value?: string | null) => value ? dateFormatter.format(new Date(`${value.slice(0, 10)}T12:00:00`)) : "—";

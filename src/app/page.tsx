@@ -1,4 +1,4 @@
-import { AppShell } from "./app-shell";
+import { AppShell } from "./app-shell-loader";
 import { AuthScreen } from "./auth-screen";
 import { createClient } from "@/lib/supabase/server";
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, ArrowDownLeft, ArrowLeft, ArrowRightLeft, BookOpen, Boxes, BriefcaseBusiness,
   CalendarDays, Check, ChevronDown, CircleDollarSign, Clock3, CreditCard, Download, FileChartColumnIncreasing,
@@ -11,11 +11,13 @@ import {
   Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer,
   Tooltip, XAxis, YAxis,
 } from "recharts";
-import { assetCategories, expenseTypes, transferTypes, type Account, type AdCampaign, type Asset, type Booking, type BookingCostPayment, type BookingPayment, type CustomCategory, type Employee, type EmployeeAdvance, type Expense, type JournalEntry, type JournalLine, type PayrollPayment, type PayrollRun, type Settings, type Transfer } from "@/lib/types";
+import { assetCategories, expenseTypes, transferTypes, type AdCampaign, type Asset, type Booking, type BookingCostPayment, type CustomCategory, type Expense, type Settings, type Transfer } from "@/lib/types";
 import { assetCost, bookingCollected, bookingCost, currency, formatDate, monthlySeries, number, summarize } from "@/lib/calculations";
 import { createClient } from "@/lib/supabase/client";
-import { postAssetJournal, postBookingCostJournal, postBookingRevenueJournal, postExpenseJournal, postTransferJournal, reverseSourceJournal } from "@/lib/accounting";
+import { fetchTable, type TableKey, type Tables } from "@/lib/data";
+import { assetEntry, bookingCostEntry, bookingRevenueEntry, expenseEntry, postEntriesOrThrow, reverseSources, transferEntry, type SourceEntry } from "@/lib/accounting";
 import { AccountingPage, AdsPage, BookingDetailsDialog, CustomersPage, EmployeesPage } from "@/app/operations-pages";
+import { Pager, usePager } from "@/app/pager";
 
 type ModuleKey = "dashboard" | "bookings" | "customers" | "ads" | "employees" | "expenses" | "assets" | "transfers" | "accounting" | "reports" | "settings";
 type FieldType = "text" | "date" | "number" | "select" | "textarea";
@@ -38,31 +40,36 @@ const tableFor = { bookings: "bookings", expenses: "expenses", assets: "assets",
 const prettyModule: Record<ModuleKey, string> = {
   dashboard: "نظرة عامة", bookings: "الحجوزات", customers: "الزبائن", ads: "الإعلانات الممولة", employees: "الموظفون", expenses: "المصاريف", assets: "الأصول", transfers: "التحويلات", accounting: "المحاسبة", reports: "التقارير", settings: "الإعدادات",
 };
-const currencyTick = (value: number) => new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 0 }).format(value);
+const tickFormatter = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 0 });
+const currencyTick = (value: number) => tickFormatter.format(value);
+
+// Tables each screen reads. They load the first time the screen opens, then stay cached.
+const tablesFor: Record<ModuleKey, TableKey[]> = {
+  dashboard: ["bookings", "bookingPayments", "expenses", "assets", "transfers"],
+  bookings: ["bookings", "bookingPayments", "bookingCostPayments", "campaigns", "expenses", "accounts"],
+  customers: ["bookings", "bookingPayments"],
+  ads: ["campaigns", "expenses", "customCategories", "accounts"],
+  employees: ["employees", "employeeAdvances", "payrollRuns", "payrollPayments", "advanceDeductions", "accounts"],
+  expenses: ["expenses", "bookings", "bookingPayments", "campaigns", "customCategories", "accounts"],
+  assets: ["assets", "customCategories", "accounts"],
+  transfers: ["transfers", "accounts"],
+  accounting: ["accounts", "bookingPayments", "expenses", "assets", "employeeAdvances", "payrollPayments"],
+  reports: ["bookings", "bookingPayments", "expenses"],
+  settings: ["customCategories"],
+};
+const emptyTables: Tables = {
+  bookings: [], expenses: [], assets: [], transfers: [], campaigns: [], bookingPayments: [], bookingCostPayments: [], customCategories: [],
+  employees: [], employeeAdvances: [], payrollRuns: [], payrollPayments: [], advanceDeductions: [], accounts: [],
+};
 
 export function AppShell({ email }: { email: string }) {
   const supabase = useMemo(() => createClient(), []);
   const [active, setActive] = useState<ModuleKey>("dashboard");
-  const [bookings, setBookings] = useState<Booking[]>([]);
-  const [expenses, setExpenses] = useState<Expense[]>([]);
-  const [assets, setAssets] = useState<Asset[]>([]);
-  const [transfers, setTransfers] = useState<Transfer[]>([]);
-  const [campaigns, setCampaigns] = useState<AdCampaign[]>([]);
-  const [bookingPayments, setBookingPayments] = useState<BookingPayment[]>([]);
-  const [bookingCostPayments, setBookingCostPayments] = useState<BookingCostPayment[]>([]);
-  const [customCategories, setCustomCategories] = useState<CustomCategory[]>([]);
-  const [employees, setEmployees] = useState<Employee[]>([]);
-  const [employeeAdvances, setEmployeeAdvances] = useState<EmployeeAdvance[]>([]);
-  const [payrollRuns, setPayrollRuns] = useState<PayrollRun[]>([]);
-  const [payrollPayments, setPayrollPayments] = useState<PayrollPayment[]>([]);
-  const [advanceDeductions, setAdvanceDeductions] = useState<{ advance_id: string; payroll_run_id: string; amount: number }[]>([]);
-  const [accounts, setAccounts] = useState<Account[]>([]);
-  const [journalEntries, setJournalEntries] = useState<JournalEntry[]>([]);
-  const [journalLines, setJournalLines] = useState<JournalLine[]>([]);
+  const [tables, setTables] = useState<Partial<Tables>>({});
   const [settings, setSettings] = useState<Settings | null>(null);
   const [workspaceId, setWorkspaceId] = useState("");
   const [workspaceName, setWorkspaceName] = useState("مساحة العمل");
-  const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [toast, setToast] = useState("");
@@ -71,70 +78,74 @@ export function AppShell({ email }: { email: string }) {
   const [modal, setModal] = useState<{ module: "bookings" | "expenses" | "assets" | "transfers"; row?: RecordRow } | null>(null);
   const [detailBookingId, setDetailBookingId] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    setLoading(true); setError("");
-    const [memberResult, bookingResult, expenseResult, assetResult, transferResult, campaignResult, paymentResult, costPaymentResult, categoryResult, employeeResult, advanceResult, payrollResult, payrollPaymentResult, deductionResult, accountResult, entryResult, lineResult] = await Promise.all([
-      supabase.from("workspace_members").select("workspace_id, workspaces(name)").limit(1).maybeSingle(),
-      supabase.from("bookings").select("*").order("event_date", { ascending: false }).limit(1000),
-      supabase.from("expenses").select("*").order("expense_date", { ascending: false }).limit(1000),
-      supabase.from("assets").select("*").order("purchase_date", { ascending: false }).limit(1000),
-      supabase.from("transfers").select("*").order("transfer_date", { ascending: false }).limit(1000),
-      supabase.from("ad_campaigns").select("*").order("starts_on", { ascending: false }).limit(1000),
-      supabase.from("booking_payments").select("*").order("payment_date", { ascending: false }).limit(3000),
-      supabase.from("booking_cost_payments").select("*").order("payment_date", { ascending: false }).limit(5000),
-      supabase.from("custom_categories").select("*").order("name").limit(1000),
-      supabase.from("employees").select("*").order("full_name").limit(1000),
-      supabase.from("employee_advances").select("*").order("advance_date", { ascending: false }).limit(3000),
-      supabase.from("payroll_runs").select("*").order("period_month", { ascending: false }).limit(3000),
-      supabase.from("payroll_payments").select("*").order("payment_date", { ascending: false }).limit(5000),
-      supabase.from("advance_deductions").select("advance_id,payroll_run_id,amount").limit(5000),
-      supabase.from("accounts").select("*").order("code").limit(1000),
-      supabase.from("journal_entries").select("*").order("entry_date", { ascending: false }).limit(5000),
-      supabase.from("journal_lines").select("*").limit(20000),
-    ]);
-    const failure = [memberResult.error, bookingResult.error, expenseResult.error, assetResult.error, transferResult.error, campaignResult.error, paymentResult.error, costPaymentResult.error, categoryResult.error, employeeResult.error, advanceResult.error, payrollResult.error, payrollPaymentResult.error, deductionResult.error, accountResult.error, entryResult.error, lineResult.error].find(Boolean);
-    if (failure) { setError(failure.message); setLoading(false); return; }
+  const latestRequest = useRef<Partial<Record<TableKey, number>>>({});
+  const requested = useRef<Set<TableKey>>(new Set());
+
+  const loadTables = useCallback(async (keys: TableKey[]) => {
+    await Promise.all(keys.map(async (key) => {
+      const request = (latestRequest.current[key] || 0) + 1;
+      latestRequest.current[key] = request; requested.current.add(key);
+      try {
+        const rows = await fetchTable(supabase, key, workspaceId);
+        // A slower, older response must not overwrite a newer one.
+        if (latestRequest.current[key] === request) setTables((previous) => ({ ...previous, [key]: rows }));
+      } catch (loadError) {
+        if (latestRequest.current[key] === request) requested.current.delete(key);
+        throw loadError;
+      }
+    }));
+  }, [supabase, workspaceId]);
+
+  /** Reloads only the tables that changed, keeping the current screen visible. */
+  const refresh = useCallback(async (...keys: TableKey[]) => {
+    try { await loadTables(keys); }
+    catch (loadError) { setError(loadError instanceof Error ? `تم الحفظ لكن تعذر تحديث العرض: ${loadError.message}` : "تعذر تحديث البيانات."); }
+  }, [loadTables]);
+
+  const openWorkspace = useCallback(async () => {
+    setLoadFailed(false);
+    const fail = (message: string) => { setError(message); setLoadFailed(true); };
+    const memberResult = await supabase.from("workspace_members").select("workspace_id, workspaces(name)").limit(1).maybeSingle();
+    if (memberResult.error) { fail(memberResult.error.message); return; }
     const member = memberResult.data as unknown as { workspace_id: string; workspaces: { name: string } | null } | null;
-    if (!member?.workspace_id) { setError("لم يتم العثور على مساحة عمل لهذا الحساب. راجع إعداد قاعدة البيانات في README."); setLoading(false); return; }
+    if (!member?.workspace_id) { fail("لم يتم العثور على مساحة عمل لهذا الحساب. راجع إعداد قاعدة البيانات في README."); return; }
     const id = member.workspace_id;
+    // Setting the workspace starts loading the open screen's tables alongside the settings row.
     setWorkspaceId(id); setWorkspaceName(member.workspaces?.name || "مساحة العمل");
-    const paymentRows = (paymentResult.data || []) as BookingPayment[];
-    const bookingRows = (bookingResult.data || []) as Booking[];
-    setBookings(bookingRows.map((booking) => ({
-      ...booking,
-      paid_amount: paymentRows.filter((payment) => payment.booking_id === booking.id).reduce((total, payment) => {
-        const amount = number(payment.cash_amount) + number(payment.card_amount) + number(payment.bank_amount);
-        return total + (payment.direction === "refund" ? -amount : amount);
-      }, 0),
-    })));
-    setExpenses((expenseResult.data || []) as Expense[]);
-    setAssets((assetResult.data || []) as Asset[]);
-    setTransfers((transferResult.data || []) as Transfer[]);
-    setCampaigns((campaignResult.data || []) as AdCampaign[]);
-    setBookingPayments(paymentRows);
-    setBookingCostPayments((costPaymentResult.data || []) as BookingCostPayment[]);
-    setCustomCategories((categoryResult.data || []) as CustomCategory[]);
-    setEmployees((employeeResult.data || []) as Employee[]);
-    setEmployeeAdvances((advanceResult.data || []) as EmployeeAdvance[]);
-    setPayrollRuns((payrollResult.data || []) as PayrollRun[]);
-    setPayrollPayments((payrollPaymentResult.data || []) as PayrollPayment[]);
-    setAdvanceDeductions((deductionResult.data || []) as { advance_id: string; payroll_run_id: string; amount: number }[]);
-    setAccounts((accountResult.data || []) as Account[]);
-    setJournalEntries((entryResult.data || []) as JournalEntry[]);
-    setJournalLines((lineResult.data || []) as JournalLine[]);
     const settingResult = await supabase.from("business_settings").select("workspace_id, opening_cash, opening_bank").eq("workspace_id", id).maybeSingle();
-    if (settingResult.error) setError(settingResult.error.message);
-    else if (settingResult.data) setSettings(settingResult.data as Settings);
-    else {
-      const initial = { workspace_id: id, opening_cash: 0, opening_bank: 0 };
-      const created = await supabase.from("business_settings").insert(initial as never).select().single();
-      if (created.error) setError(created.error.message);
-      else setSettings(created.data as Settings);
-    }
-    setLoading(false);
+    if (settingResult.error) { fail(settingResult.error.message); return; }
+    if (settingResult.data) { setSettings(settingResult.data as Settings); return; }
+    const created = await supabase.from("business_settings").insert({ workspace_id: id, opening_cash: 0, opening_bank: 0 } as never).select().single();
+    if (created.error) fail(created.error.message);
+    else setSettings(created.data as Settings);
   }, [supabase]);
 
-  useEffect(() => { const timer = window.setTimeout(() => { void refresh(); }, 0); return () => window.clearTimeout(timer); }, [refresh]);
+  const loadScreen = useCallback(async (module: ModuleKey) => {
+    setLoadFailed(false);
+    try { await loadTables(tablesFor[module].filter((key) => !requested.current.has(key))); }
+    catch (loadError) { setError(loadError instanceof Error ? loadError.message : "تعذر تحميل البيانات."); setLoadFailed(true); }
+  }, [loadTables]);
+
+  function retryLoading() {
+    setError("");
+    if (!settings) void openWorkspace();
+    if (workspaceId) void loadScreen(active);
+  }
+
+  useEffect(() => { const timer = window.setTimeout(() => { void openWorkspace(); }, 0); return () => window.clearTimeout(timer); }, [openWorkspace]);
+  useEffect(() => { if (!workspaceId) return; const timer = window.setTimeout(() => { void loadScreen(active); }, 0); return () => window.clearTimeout(timer); }, [active, workspaceId, loadScreen]);
+
+  const { bookings: bookingRows, expenses, assets, transfers, campaigns, bookingPayments, bookingCostPayments, customCategories, employees, employeeAdvances, payrollRuns, payrollPayments, advanceDeductions, accounts } = { ...emptyTables, ...tables };
+  const ready = Boolean(settings) && tablesFor[active].every((key) => tables[key]);
+  const bookings = useMemo(() => {
+    const paid = new Map<string, number>();
+    for (const payment of bookingPayments) {
+      const amount = number(payment.cash_amount) + number(payment.card_amount) + number(payment.bank_amount);
+      paid.set(payment.booking_id, (paid.get(payment.booking_id) || 0) + (payment.direction === "refund" ? -amount : amount));
+    }
+    return bookingRows.map((booking) => ({ ...booking, paid_amount: paid.get(booking.id) || 0 }));
+  }, [bookingRows, bookingPayments]);
+
   useEffect(() => { if (!toast) return; const timer = setTimeout(() => setToast(""), 2800); return () => clearTimeout(timer); }, [toast]);
 
   const stats = useMemo(() => summarize(bookings, expenses, assets, transfers, settings), [bookings, expenses, assets, transfers, settings]);
@@ -180,41 +191,42 @@ export function AppShell({ email }: { email: string }) {
     if (result.error) { setError(result.error.message); setSaving(false); return false; }
     try {
       const saved = result.data as unknown as RecordRow;
-      if (module === "expenses") await postExpenseJournal(supabase, workspaceId, accounts, saved as Expense);
-      if (module === "assets") await postAssetJournal(supabase, workspaceId, accounts, saved as Asset);
-      if (module === "transfers") await postTransferJournal(supabase, workspaceId, accounts, saved as Transfer);
+      const entries: (SourceEntry | null)[] = [];
+      const reversals: { source_type: string; source_id: string; description: string }[] = [];
+      if (module === "expenses") entries.push(expenseEntry(accounts, saved as Expense));
+      if (module === "assets") entries.push(assetEntry(accounts, saved as Asset));
+      if (module === "transfers") entries.push(transferEntry(accounts, saved as Transfer));
       if (module === "bookings") {
         const booking = saved as Booking;
-        const updatedPayments = bookingPayments.filter((payment) => payment.booking_id === booking.id);
-        if (booking.status === "Completed") {
-          await postBookingRevenueJournal(supabase, workspaceId, accounts, booking, updatedPayments);
-        } else if (booking.status === "Cancelled") {
-          await reverseSourceJournal(supabase, workspaceId, "booking_revenue", booking.id, `إيراد الحجز · ${booking.client_name}`);
-        }
-        if (bookingCost(booking) > 0) await postBookingCostJournal(supabase, workspaceId, accounts, booking);
-        else {
-          await reverseSourceJournal(supabase, workspaceId, "booking_cost", booking.id, `تكاليف الحجز · ${booking.client_name}`);
-        }
+        if (booking.status === "Completed") entries.push(bookingRevenueEntry(accounts, booking, bookingPayments.filter((payment) => payment.booking_id === booking.id)));
+        else if (booking.status === "Cancelled") reversals.push({ source_type: "booking_revenue", source_id: booking.id, description: `إيراد الحجز · ${booking.client_name}` });
+        if (bookingCost(booking) > 0) entries.push(bookingCostEntry(accounts, booking));
+        else reversals.push({ source_type: "booking_cost", source_id: booking.id, description: `تكاليف الحجز · ${booking.client_name}` });
       }
+      await reverseSources(supabase, workspaceId, reversals);
+      await postEntriesOrThrow(supabase, workspaceId, entries);
     } catch (postingError) {
       setError(postingError instanceof Error ? `تم حفظ السجل لكن تعذر ترحيل قيده: ${postingError.message}` : "تم حفظ السجل لكن تعذر ترحيل قيده.");
     }
-    await refresh(); setSaving(false); setModal(null); setToast(rowId ? "تم تحديث السجل" : "تمت إضافة السجل"); return true;
+    await refresh(module); setSaving(false); setModal(null); setToast(rowId ? "تم تحديث السجل" : "تمت إضافة السجل"); return true;
   }
 
   async function removeRecord(module: "bookings" | "expenses" | "assets" | "transfers", id: string) {
     if (!window.confirm("هل تريد حذف هذا السجل؟ لا يمكن التراجع عن الحذف.")) return;
     try {
-      if (module === "bookings") {
-        const booking = bookings.find((item) => item.id === id);
-        for (const payment of bookingPayments.filter((item) => item.booking_id === id)) await reverseSourceJournal(supabase, workspaceId, "booking_payment", payment.id, "حركة حجز محذوف");
-        for (const payment of bookingCostPayments.filter((item) => item.booking_id === id)) await reverseSourceJournal(supabase, workspaceId, "booking_cost_payment", payment.id, "دفعة تكلفة حجز محذوف");
-        await reverseSourceJournal(supabase, workspaceId, "booking_revenue", id, "حجز محذوف");
-        await reverseSourceJournal(supabase, workspaceId, "booking_cost", id, "حجز محذوف");
-      } else await reverseSourceJournal(supabase, workspaceId, module === "expenses" ? "expense" : module === "assets" ? "asset" : "transfer", id, "سجل محذوف");
+      await reverseSources(supabase, workspaceId, module === "bookings" ? [
+        ...bookingPayments.filter((item) => item.booking_id === id).map((item) => ({ source_type: "booking_payment", source_id: item.id, description: "حركة حجز محذوف" })),
+        ...bookingCostPayments.filter((item) => item.booking_id === id).map((item) => ({ source_type: "booking_cost_payment", source_id: item.id, description: "دفعة تكلفة حجز محذوف" })),
+        { source_type: "booking_revenue", source_id: id, description: "حجز محذوف" },
+        { source_type: "booking_cost", source_id: id, description: "حجز محذوف" },
+      ] : [{ source_type: module === "expenses" ? "expense" : module === "assets" ? "asset" : "transfer", source_id: id, description: "سجل محذوف" }]);
     } catch (postingError) { setError(postingError instanceof Error ? postingError.message : "تعذر عكس القيد المحاسبي"); return; }
     const { error: removeError } = await supabase.from(tableFor[module]).delete().eq("id", id).eq("workspace_id", workspaceId);
-    if (removeError) setError(removeError.message); else { await refresh(); setToast("تم حذف السجل"); }
+    if (removeError) setError(removeError.message); else {
+      // Deleting a booking also removes its payments and unlinks its expenses.
+      await refresh(...(module === "bookings" ? ["bookings", "bookingPayments", "bookingCostPayments", "expenses"] as const : [module]));
+      setToast("تم حذف السجل");
+    }
   }
 
   async function saveSettings(event: FormEvent<HTMLFormElement>) {
@@ -230,12 +242,12 @@ export function AppShell({ email }: { email: string }) {
     const name = rawName.trim(); if (!name) { setError("اكتب اسماً للنوع أولاً."); return; }
     const { error: insertError } = await supabase.from("custom_categories").insert({ workspace_id: workspaceId, group_key, name } as never);
     if (insertError) { setError(insertError.code === "23505" ? "هذا النوع موجود مسبقاً." : insertError.message); return; }
-    await refresh(); setToast("تمت إضافة النوع إلى القائمة");
+    await refresh("customCategories"); setToast("تمت إضافة النوع إلى القائمة");
   }
 
   async function deleteCustomCategory(id: string) {
     const { error: deleteError } = await supabase.from("custom_categories").delete().eq("workspace_id", workspaceId).eq("id", id);
-    if (deleteError) setError(deleteError.message); else { await refresh(); setToast("تم حذف النوع المخصص"); }
+    if (deleteError) setError(deleteError.message); else { await refresh("customCategories"); setToast("تم حذف النوع المخصص"); }
   }
 
   const pageTitle = active === "dashboard" ? "نظرة عامة" : prettyModule[active];
@@ -273,15 +285,15 @@ export function AppShell({ email }: { email: string }) {
         </header>
         <div className="page-wrap">
           {error && <div className="error-banner"><span>{error}</span><button onClick={() => setError("")} aria-label="إغلاق"><X size={17} /></button></div>}
-          {loading ? <div className="loading-state"><LoaderCircle className="spin" size={28} /><span>جارٍ تحميل بيانات مساحة عملك…</span></div> : <>
+          {!ready ? <div className="loading-state">{loadFailed ? <button className="secondary-button" onClick={retryLoading}>إعادة المحاولة</button> : <><LoaderCircle className="spin" size={28} /><span>جارٍ تحميل بيانات مساحة عملك…</span></>}</div> : <>
             {active === "dashboard" && <Dashboard stats={stats} bookings={bookings} expenses={expenses} assets={assets} transfers={transfers} monthly={monthly} onOpen={(key) => setActive(key)} />}
             {active === "reports" && <Reports monthly={monthly} bookings={bookings} expenses={expenses} />}
             {active === "settings" && <SettingsPage settings={settings} categories={customCategories} onSave={saveSettings} onAddCategory={addCustomCategory} onDeleteCategory={deleteCustomCategory} saving={saving} />}
-            {active === "customers" && <CustomersPage bookings={bookings} payments={bookingPayments} />}
-            {active === "ads" && <AdsPage workspaceId={workspaceId} campaigns={campaigns} expenses={expenses} customPlatforms={customCategories.filter(item=>item.group_key==="ad_platform").map(item=>item.name)} onRefresh={refresh} onToast={setToast} onError={setError} />}
-            {active === "employees" && <EmployeesPage workspaceId={workspaceId} employees={employees} advances={employeeAdvances} payrollRuns={payrollRuns} payrollPayments={payrollPayments} advanceDeductions={advanceDeductions} onRefresh={refresh} onToast={setToast} onError={setError} />}
-            {active === "accounting" && <AccountingPage workspaceId={workspaceId} accounts={accounts} entries={journalEntries} lines={journalLines} bookings={bookings} bookingPayments={bookingPayments} bookingCostPayments={bookingCostPayments} expenses={expenses} assets={assets} transfers={transfers} employees={employees} advances={employeeAdvances} payrollRuns={payrollRuns} payrollPayments={payrollPayments} onRefresh={refresh} onToast={setToast} onError={setError} />}
-            {["bookings", "expenses", "assets", "transfers"].includes(active) && <RecordsPage
+            {active === "customers" && <CustomersPage bookings={bookings} />}
+            {active === "ads" && <AdsPage workspaceId={workspaceId} accounts={accounts} campaigns={campaigns} expenses={expenses} customPlatforms={customCategories.filter(item=>item.group_key==="ad_platform").map(item=>item.name)} onRefresh={refresh} onToast={setToast} onError={setError} />}
+            {active === "employees" && <EmployeesPage workspaceId={workspaceId} accounts={accounts} employees={employees} advances={employeeAdvances} payrollRuns={payrollRuns} payrollPayments={payrollPayments} advanceDeductions={advanceDeductions} onRefresh={refresh} onToast={setToast} onError={setError} />}
+            {active === "accounting" && <AccountingPage workspaceId={workspaceId} accounts={accounts} bookingPayments={bookingPayments} expenses={expenses} assets={assets} advances={employeeAdvances} payrollPayments={payrollPayments} onToast={setToast} onError={setError} />}
+            {["bookings", "expenses", "assets", "transfers"].includes(active) && <RecordsPage key={active}
               module={active as "bookings" | "expenses" | "assets" | "transfers"} rows={filteredRows} query={query} setQuery={setQuery}
               filter={filter} setFilter={setFilter} onAdd={() => setModal({ module: active as "bookings" | "expenses" | "assets" | "transfers" })}
               onEdit={(row) => setModal({ module: active as "bookings" | "expenses" | "assets" | "transfers", row })}
@@ -428,11 +440,13 @@ function RecordsPage({ module, rows, query, setQuery, filter, setFilter, onAdd, 
   const descriptions: Record<string, string> = { bookings: "تابع تفاصيل العملاء والمواعيد والدفعات والتكاليف.", expenses: "سجّل المصاريف العامة غير المرتبطة بتكلفة حجز.", assets: "تابع مشتريات النشاط والإيرادات الناتجة عن تأجيرها.", transfers: "سجّل حركة السيولة بين الصندوق والمصرف والسحوبات." };
   const statuses = module === "bookings" ? ["All", "Pending", "Confirmed", "Completed", "Cancelled"] : module === "assets" ? ["All", "Available", "Rented", "Maintenance", "Damaged", "Retired"] : [];
   const columns = columnsFor(module);
+  const { visible, page, pageCount, setPage } = usePager(rows);
   return <>
     <div className="welcome-row records-heading"><div><p className="eyebrow">{english[module]}</p><h1>{title[module]}</h1><p className="muted">{descriptions[module]}</p></div><button className="primary-button" onClick={onAdd}><Plus size={18} /> {module === "bookings" ? "إضافة حجز" : module === "expenses" ? "تسجيل مصروف" : module === "assets" ? "إضافة أصل" : "تسجيل تحويل"}</button></div>
-    <section className="panel records-panel"><div className="records-toolbar"><div className="search-box"><Search size={17} /><input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="ابحث في السجلات…" /></div><div className="toolbar-right">{statuses.length > 0 && <select value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="تصفية حسب الحالة">{statuses.map((value) => <option key={value} value={value}>{value === "All" ? "كل الحالات" : value}</option>)}</select>}<span className="rows-count">{rows.length} سجل</span></div></div>
-      {rows.length ? <div className="table-scroll"><table className="records-table"><thead><tr>{columns.map((column) => <th key={column.key}>{column.label}</th>)}<th>إجراءات</th></tr></thead><tbody>{rows.map((row) => <tr key={row.id}>{columns.map((column) => <td key={column.key}>{renderCell(row, column.key)}</td>)}<td><div className="row-actions">{module === "bookings" && <button onClick={() => onDetails(row)} title="التفاصيل"><Eye size={15} /></button>}<button onClick={() => onEdit(row)} title="تعديل"><SlidersHorizontal size={15} /></button><button onClick={() => onDelete(row.id)} title="حذف" className="delete-action"><X size={15} /></button></div></td></tr>)}</tbody></table></div> : <EmptyState title={query ? "لا توجد نتائج مطابقة" : "لا توجد سجلات بعد"} text={query ? "جرّب كلمة بحث أخرى." : "ابدأ بإضافة أول سجل إلى هذا القسم."} onClick={onAdd} button={module === "bookings" ? "إضافة حجز" : "إضافة سجل"} />}
-      <div className="table-footer"><span>تعرض البيانات المحفوظة في مساحة عملك فقط.</span><span>{rows.length} من {rows.length} سجل</span></div>
+    <section className="panel records-panel"><div className="records-toolbar"><div className="search-box"><Search size={17} /><input value={query} onChange={(e) => { setQuery(e.target.value); setPage(0); }} placeholder="ابحث في السجلات…" /></div><div className="toolbar-right">{statuses.length > 0 && <select value={filter} onChange={(e) => { setFilter(e.target.value); setPage(0); }} aria-label="تصفية حسب الحالة">{statuses.map((value) => <option key={value} value={value}>{value === "All" ? "كل الحالات" : value}</option>)}</select>}<span className="rows-count">{rows.length} سجل</span></div></div>
+      {rows.length ? <div className="table-scroll"><table className="records-table"><thead><tr>{columns.map((column) => <th key={column.key}>{column.label}</th>)}<th>إجراءات</th></tr></thead><tbody>{visible.map((row) => <tr key={row.id}>{columns.map((column) => <td key={column.key}>{renderCell(row, column.key)}</td>)}<td><div className="row-actions">{module === "bookings" && <button onClick={() => onDetails(row)} title="التفاصيل"><Eye size={15} /></button>}<button onClick={() => onEdit(row)} title="تعديل"><SlidersHorizontal size={15} /></button><button onClick={() => onDelete(row.id)} title="حذف" className="delete-action"><X size={15} /></button></div></td></tr>)}</tbody></table></div> : <EmptyState title={query ? "لا توجد نتائج مطابقة" : "لا توجد سجلات بعد"} text={query ? "جرّب كلمة بحث أخرى." : "ابدأ بإضافة أول سجل إلى هذا القسم."} onClick={onAdd} button={module === "bookings" ? "إضافة حجز" : "إضافة سجل"} />}
+      <Pager page={page} pageCount={pageCount} onPage={setPage} />
+      <div className="table-footer"><span>تعرض البيانات المحفوظة في مساحة عملك فقط.</span><span>{visible.length} من {rows.length} سجل</span></div>
     </section>
   </>;
 }
