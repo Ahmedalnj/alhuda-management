@@ -73,12 +73,16 @@ export function monthlySeries(bookings: Booking[], expenses: Expense[], start = 
     const revenue = bookings.reduce((sum, booking) => booking.event_date?.slice(0, 7) === key ? sum + bookingCollected(booking) : sum, 0);
     const bookingSpend = bookings.reduce((sum, booking) => booking.event_date?.slice(0, 7) === key ? sum + bookingCost(booking) : sum, 0);
     const expenseSpend = expenses.reduce((sum, expense) => expense.expense_date?.slice(0, 7) === key ? sum + number(expense.amount) : sum, 0);
-    return { month: date.toLocaleDateString("en", { month: "short" }), fullMonth: key, revenue, expenses: bookingSpend + expenseSpend, profit: revenue - bookingSpend - expenseSpend };
+    return { month: date.toLocaleDateString("ar-LY", { month: "long" }), fullMonth: key, revenue, expenses: bookingSpend + expenseSpend, profit: revenue - bookingSpend - expenseSpend };
   });
 }
 
 // Building an Intl formatter is far more expensive than using one, so share them.
-const currencyFormatter = new Intl.NumberFormat("en-LY", { style: "currency", currency: "LYD", maximumFractionDigits: 0 });
-const dateFormatter = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", year: "numeric" });
-export const currency = (value: number) => currencyFormatter.format(number(value));
+const amountFormatter = new Intl.NumberFormat("en", { maximumFractionDigits: 0 });
+const signedAmountFormatter = new Intl.NumberFormat("en", { maximumFractionDigits: 0, signDisplay: "exceptZero" });
+// Isolating the number keeps its sign on the correct side inside Arabic text.
+const dinars = (amount: string) => `\u2066${amount}\u2069\u00a0د.ل`;
+const dateFormatter = new Intl.DateTimeFormat("ar-LY", { day: "numeric", month: "long", year: "numeric" });
+export const currency = (value: number) => dinars(amountFormatter.format(number(value)));
+export const signedCurrency = (value: number) => dinars(signedAmountFormatter.format(number(value)));
 export const formatDate = (value?: string | null) => value ? dateFormatter.format(new Date(`${value.slice(0, 10)}T12:00:00`)) : "—";

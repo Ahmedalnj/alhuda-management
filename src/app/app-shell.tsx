@@ -1,41 +1,41 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   Activity, ArrowDownLeft, ArrowLeft, ArrowRightLeft, BookOpen, Boxes, BriefcaseBusiness,
-  CalendarDays, Check, ChevronDown, CircleDollarSign, Clock3, CreditCard, Download, FileChartColumnIncreasing,
-  Eye, LayoutDashboard, LoaderCircle, LogOut, Plus, Search, Settings2, ShoppingBag, SlidersHorizontal,
-  Megaphone, Sparkles, TrendingUp, UserRound, Users, Wallet, X,
+  CalendarDays, Check, CircleDollarSign, CreditCard, Download, FileChartColumnIncreasing,
+  Eye, LayoutDashboard, LoaderCircle, LogOut, Menu, Pencil, Plus, Search, Settings2, SlidersHorizontal,
+  Megaphone, Sparkles, Trash2, TrendingUp, UserRound, Users, Wallet, X,
 } from "lucide-react";
-import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer,
-  Tooltip, XAxis, YAxis,
-} from "recharts";
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { assetCategories, expenseTypes, transferTypes, type AdCampaign, type Asset, type Booking, type BookingCostPayment, type CustomCategory, type Expense, type Settings, type Transfer } from "@/lib/types";
-import { assetCost, bookingCollected, bookingCost, currency, formatDate, monthlySeries, number, summarize } from "@/lib/calculations";
+import { assetCost, bookingCollected, bookingCost, currency, formatDate, monthlySeries, number, signedCurrency, summarize } from "@/lib/calculations";
 import { createClient } from "@/lib/supabase/client";
 import { fetchTable, type TableKey, type Tables } from "@/lib/data";
 import { assetEntry, bookingCostEntry, bookingRevenueEntry, expenseEntry, postEntriesOrThrow, reverseSources, transferEntry, type SourceEntry } from "@/lib/accounting";
 import { AccountingPage, AdsPage, BookingDetailsDialog, CustomersPage, EmployeesPage } from "@/app/operations-pages";
+import { Dialog } from "@/app/dialog";
 import { Pager, usePager } from "@/app/pager";
+import { displayLabel, statusLabels } from "@/lib/labels";
 
 type ModuleKey = "dashboard" | "bookings" | "customers" | "ads" | "employees" | "expenses" | "assets" | "transfers" | "accounting" | "reports" | "settings";
 type FieldType = "text" | "date" | "number" | "select" | "textarea";
-type FieldSpec = { key: string; label: string; type: FieldType; required?: boolean; options?: readonly string[] | string[]; min?: number; step?: number };
+type FieldSpec = { section?: string; key: string; label: string; type: FieldType; required?: boolean; options?: readonly string[] | string[]; min?: number; step?: number };
 type RecordRow = Booking | Expense | Asset | Transfer;
 
-const navigation: { key: ModuleKey; title: string; subtitle: string; icon: typeof LayoutDashboard }[] = [
-  { key: "dashboard", title: "نظرة عامة", subtitle: "Dashboard", icon: LayoutDashboard },
-  { key: "bookings", title: "الحجوزات", subtitle: "Bookings", icon: CalendarDays },
-  { key: "customers", title: "الزبائن", subtitle: "Customers", icon: UserRound },
-  { key: "ads", title: "الإعلانات الممولة", subtitle: "Campaigns", icon: Megaphone },
-  { key: "employees", title: "الموظفون", subtitle: "Employees", icon: Users },
-  { key: "expenses", title: "المصاريف", subtitle: "Expenses", icon: CreditCard },
-  { key: "assets", title: "الأصول", subtitle: "Assets", icon: Boxes },
-  { key: "transfers", title: "التحويلات", subtitle: "Transfers", icon: ArrowRightLeft },
-  { key: "accounting", title: "المحاسبة", subtitle: "Accounting", icon: BookOpen },
-  { key: "reports", title: "التقارير", subtitle: "Reports", icon: FileChartColumnIncreasing },
+const navigation: { key: ModuleKey; title: string; icon: typeof LayoutDashboard }[] = [
+  { key: "dashboard", title: "نظرة عامة", icon: LayoutDashboard },
+  { key: "bookings", title: "الحجوزات", icon: CalendarDays },
+  { key: "customers", title: "الزبائن", icon: UserRound },
+  { key: "ads", title: "الإعلانات الممولة", icon: Megaphone },
+  { key: "employees", title: "الموظفون", icon: Users },
+  { key: "expenses", title: "المصاريف", icon: CreditCard },
+  { key: "assets", title: "الأصول", icon: Boxes },
+  { key: "transfers", title: "التحويلات", icon: ArrowRightLeft },
+  { key: "accounting", title: "المحاسبة", icon: BookOpen },
+  { key: "reports", title: "التقارير", icon: FileChartColumnIncreasing },
 ];
+const bottomNavigation: ModuleKey[] = ["dashboard", "bookings", "expenses", "accounting"];
 const tableFor = { bookings: "bookings", expenses: "expenses", assets: "assets", transfers: "transfers" } as const;
 const prettyModule: Record<ModuleKey, string> = {
   dashboard: "نظرة عامة", bookings: "الحجوزات", customers: "الزبائن", ads: "الإعلانات الممولة", employees: "الموظفون", expenses: "المصاريف", assets: "الأصول", transfers: "التحويلات", accounting: "المحاسبة", reports: "التقارير", settings: "الإعدادات",
@@ -62,9 +62,22 @@ const emptyTables: Tables = {
   employees: [], employeeAdvances: [], payrollRuns: [], payrollPayments: [], advanceDeductions: [], accounts: [],
 };
 
+// The open screen lives in the address (#bookings), so Back, reload and bookmarks work.
+const screenListeners = new Set<() => void>();
+const notifyScreen = () => screenListeners.forEach((listener) => listener());
+function subscribeScreen(listener: () => void) {
+  screenListeners.add(listener); window.addEventListener("popstate", notifyScreen); window.addEventListener("hashchange", notifyScreen);
+  return () => {
+    screenListeners.delete(listener);
+    if (!screenListeners.size) { window.removeEventListener("popstate", notifyScreen); window.removeEventListener("hashchange", notifyScreen); }
+  };
+}
+const readScreen = (): ModuleKey => { const key = window.location.hash.slice(1); return Object.hasOwn(prettyModule, key) ? key as ModuleKey : "dashboard"; };
+
 export function AppShell({ email }: { email: string }) {
   const supabase = useMemo(() => createClient(), []);
-  const [active, setActive] = useState<ModuleKey>("dashboard");
+  const active = useSyncExternalStore<ModuleKey>(subscribeScreen, readScreen, () => "dashboard");
+  const [menuOpen, setMenuOpen] = useState(false);
   const [tables, setTables] = useState<Partial<Tables>>({});
   const [settings, setSettings] = useState<Settings | null>(null);
   const [workspaceId, setWorkspaceId] = useState("");
@@ -77,6 +90,14 @@ export function AppShell({ email }: { email: string }) {
   const [filter, setFilter] = useState("All");
   const [modal, setModal] = useState<{ module: "bookings" | "expenses" | "assets" | "transfers"; row?: RecordRow } | null>(null);
   const [detailBookingId, setDetailBookingId] = useState<string | null>(null);
+
+  const resetView = useCallback(() => { setFilter("All"); setQuery(""); setModal(null); setDetailBookingId(null); setMenuOpen(false); setError(""); }, []);
+  const openScreen = useCallback((key: ModuleKey) => {
+    resetView();
+    if (readScreen() !== key) { window.history.pushState(null, "", `#${key}`); notifyScreen(); }
+    window.scrollTo(0, 0);
+  }, [resetView]);
+  useEffect(() => { window.addEventListener("popstate", resetView); return () => window.removeEventListener("popstate", resetView); }, [resetView]);
 
   const latestRequest = useRef<Partial<Record<TableKey, number>>>({});
   const requested = useRef<Set<TableKey>>(new Set());
@@ -152,6 +173,7 @@ export function AppShell({ email }: { email: string }) {
   const monthly = useMemo(() => monthlySeries(bookings, expenses, new Date(new Date().getFullYear(), new Date().getMonth() - 11, 1), 12), [bookings, expenses]);
 
   async function signOut() {
+    if (!window.confirm("هل تريد تسجيل الخروج؟")) return;
     await supabase.auth.signOut(); window.location.reload();
   }
 
@@ -246,12 +268,12 @@ export function AppShell({ email }: { email: string }) {
   }
 
   async function deleteCustomCategory(id: string) {
+    if (!window.confirm("هل تريد حذف هذا النوع من القائمة؟ السجلات المحفوظة لن تتغير.")) return;
     const { error: deleteError } = await supabase.from("custom_categories").delete().eq("workspace_id", workspaceId).eq("id", id);
     if (deleteError) setError(deleteError.message); else { await refresh("customCategories"); setToast("تم حذف النوع المخصص"); }
   }
 
   const pageTitle = active === "dashboard" ? "نظرة عامة" : prettyModule[active];
-  const activeNav = navigation.find((item) => item.key === active);
   const filteredRows = useMemo(() => {
     const rows: RecordRow[] = active === "bookings" ? bookings : active === "expenses" ? expenses : active === "assets" ? assets : active === "transfers" ? transfers : [];
     return rows.filter((row) => {
@@ -265,28 +287,28 @@ export function AppShell({ email }: { email: string }) {
   return (
     <div className="app-shell" dir="ltr">
       <aside className="sidebar" dir="rtl">
-        <div className="side-brand"><div className="brand-mark">ه</div><div><strong>الهُدى</strong><small>إدارة الأعمال</small></div><span className="brand-beta">BETA</span></div>
-        <button className="workspace-switch"><span className="workspace-avatar">{workspaceName.slice(0, 1)}</span><span className="workspace-text"><b>{workspaceName}</b><small>مساحة العمل</small></span><ChevronDown size={16} /></button>
+        <div className="side-brand"><div className="brand-mark">ه</div><div><strong>الهُدى</strong><small>إدارة الأعمال</small></div><span className="brand-beta">تجريبي</span></div>
+        <div className="workspace-switch"><span className="workspace-avatar">{workspaceName.slice(0, 1)}</span><span className="workspace-text"><b>{workspaceName}</b><small>مساحة العمل</small></span></div>
         <p className="nav-label">القائمة الرئيسية</p>
         <nav className="main-nav" aria-label="التنقل الرئيسي">
-          {navigation.map(({ key, title, subtitle, icon: Icon }) => <button key={key} className={`nav-item ${active === key ? "active" : ""}`} onClick={() => { setActive(key); setFilter("All"); setQuery(""); }}><Icon size={19} strokeWidth={1.8} /><span>{title}</span><small>{subtitle}</small>{active === key && <i />}</button>)}
+          {navigation.map(({ key, title, icon: Icon }) => <button key={key} className={`nav-item ${active === key ? "active" : ""}`} aria-current={active === key ? "page" : undefined} onClick={() => openScreen(key)}><Icon size={19} strokeWidth={1.8} aria-hidden /><span>{title}</span></button>)}
         </nav>
         <div className="sidebar-bottom">
           <div className="side-tip"><div><Sparkles size={16} /> تلميحة سريعة</div><p>حدّث حالة الحجز بعد المناسبة حتى تظهر إيراداته في تقاريرك.</p></div>
-          <button className={`nav-item ${active === "settings" ? "active" : ""}`} onClick={() => setActive("settings")}><Settings2 size={18} /><span>الإعدادات</span><small>Settings</small></button>
-          <button className="profile-card" onClick={signOut}><span className="profile-avatar">{email.slice(0, 1).toUpperCase()}</span><span><b>{email.split("@")[0]}</b><small>{email}</small></span><LogOut size={17} /></button>
+          <button className={`nav-item ${active === "settings" ? "active" : ""}`} aria-current={active === "settings" ? "page" : undefined} onClick={() => openScreen("settings")}><Settings2 size={18} aria-hidden /><span>الإعدادات</span></button>
+          <div className="profile-card"><span className="profile-avatar" aria-hidden>{email.slice(0, 1).toUpperCase()}</span><span><b>{email.split("@")[0]}</b><small>{email}</small></span><button className="sign-out" onClick={signOut} aria-label="تسجيل الخروج" title="تسجيل الخروج"><LogOut size={18} /></button></div>
         </div>
       </aside>
 
       <main className="main-content" dir="rtl">
         <header className="topbar">
-          <div className="breadcrumb"><span>الهُدى</span><span className="slash">/</span><b>{pageTitle}</b>{activeNav && <small>{activeNav.subtitle}</small>}</div>
-          <div className="top-actions"><span className="today-pill"><CalendarDays size={15} />{new Intl.DateTimeFormat("ar-LY", { day: "numeric", month: "long", year: "numeric" }).format(new Date())}</span><button className="avatar-small" title={email}>{email.slice(0, 1).toUpperCase()}</button></div>
+          <div className="breadcrumb"><span>الهُدى</span><span className="slash">/</span><b>{pageTitle}</b></div>
+          <div className="top-actions"><span className="today-pill"><CalendarDays size={15} />{new Intl.DateTimeFormat("ar-LY", { day: "numeric", month: "long", year: "numeric" }).format(new Date())}</span></div>
         </header>
         <div className="page-wrap">
-          {error && <div className="error-banner"><span>{error}</span><button onClick={() => setError("")} aria-label="إغلاق"><X size={17} /></button></div>}
-          {!ready ? <div className="loading-state">{loadFailed ? <button className="secondary-button" onClick={retryLoading}>إعادة المحاولة</button> : <><LoaderCircle className="spin" size={28} /><span>جارٍ تحميل بيانات مساحة عملك…</span></>}</div> : <>
-            {active === "dashboard" && <Dashboard stats={stats} bookings={bookings} expenses={expenses} assets={assets} transfers={transfers} monthly={monthly} onOpen={(key) => setActive(key)} />}
+          {error && <div className="error-banner" role="alert"><span>{error}</span><button onClick={() => setError("")} aria-label="إغلاق"><X size={17} /></button></div>}
+          {!ready ? <div className="loading-state" role="status">{loadFailed ? <button className="secondary-button" onClick={retryLoading}>إعادة المحاولة</button> : <><LoaderCircle className="spin" size={28} /><span>جارٍ تحميل بيانات مساحة عملك…</span></>}</div> : <>
+            {active === "dashboard" && <Dashboard stats={stats} bookings={bookings} expenses={expenses} assets={assets} transfers={transfers} monthly={monthly} onOpen={openScreen} onAddBooking={() => { openScreen("bookings"); setModal({ module: "bookings" }); }} onOpenBooking={(id) => { openScreen("bookings"); setDetailBookingId(id); }} />}
             {active === "reports" && <Reports monthly={monthly} bookings={bookings} expenses={expenses} />}
             {active === "settings" && <SettingsPage settings={settings} categories={customCategories} onSave={saveSettings} onAddCategory={addCustomCategory} onDeleteCategory={deleteCustomCategory} saving={saving} />}
             {active === "customers" && <CustomersPage bookings={bookings} />}
@@ -302,18 +324,29 @@ export function AppShell({ email }: { email: string }) {
           </>}
         </div>
       </main>
-      {modal && <RecordModal module={modal.module} row={modal.row} bookings={bookings} campaigns={campaigns} customCategories={customCategories} saving={saving} onClose={() => setModal(null)} onSave={(form) => saveRecord(modal.module, modal.row?.id, form)} />}
-      {detailBookingId && bookings.some((item) => item.id === detailBookingId) && <BookingDetailsDialog booking={bookings.find((item) => item.id === detailBookingId)!} payments={bookingPayments.filter((item) => item.booking_id === detailBookingId)} costPayments={bookingCostPayments.filter((item) => item.booking_id === detailBookingId)} expenses={expenses.filter((item) => item.linked_booking_id === detailBookingId)} campaigns={campaigns} accounts={accounts} onClose={() => setDetailBookingId(null)} onRefresh={refresh} onError={setError} onToast={setToast} />}
-      {toast && <div className="toast"><Check size={17} />{toast}</div>}
+      <nav className="bottom-nav" dir="rtl" aria-label="التنقل السريع">
+        {navigation.filter((item) => bottomNavigation.includes(item.key)).map(({ key, title, icon: Icon }) => <button key={key} className={active === key ? "active" : ""} aria-current={active === key ? "page" : undefined} onClick={() => openScreen(key)}><Icon size={21} aria-hidden /><span>{title}</span></button>)}
+        <button className={bottomNavigation.includes(active) ? "" : "active"} aria-haspopup="dialog" onClick={() => setMenuOpen(true)}><Menu size={21} aria-hidden /><span>المزيد</span></button>
+      </nav>
+      {menuOpen && <Dialog title="كل الأقسام" description={email} onClose={() => setMenuOpen(false)}>
+        <div className="menu-grid">
+          {[...navigation, { key: "settings" as const, title: "الإعدادات", icon: Settings2 }].filter((item) => !bottomNavigation.includes(item.key)).map(({ key, title, icon: Icon }) => <button key={key} className={active === key ? "active" : ""} aria-current={active === key ? "page" : undefined} onClick={() => openScreen(key)}><Icon size={20} aria-hidden />{title}</button>)}
+          <button className="menu-sign-out" onClick={signOut}><LogOut size={20} aria-hidden />تسجيل الخروج</button>
+        </div>
+      </Dialog>}
+      {ready && modal && modal.module === active && <RecordModal module={modal.module} row={modal.row} bookings={bookings} campaigns={campaigns} customCategories={customCategories} saving={saving} onClose={() => setModal(null)} onSave={(form) => saveRecord(modal.module, modal.row?.id, form)} />}
+      {ready && active === "bookings" && detailBookingId && bookings.some((item) => item.id === detailBookingId) && <BookingDetailsDialog booking={bookings.find((item) => item.id === detailBookingId)!} payments={bookingPayments.filter((item) => item.booking_id === detailBookingId)} costPayments={bookingCostPayments.filter((item) => item.booking_id === detailBookingId)} expenses={expenses.filter((item) => item.linked_booking_id === detailBookingId)} campaigns={campaigns} accounts={accounts} onClose={() => setDetailBookingId(null)} onRefresh={refresh} onError={setError} onToast={setToast} />}
+      <div role="status">{toast && <div className="toast"><Check size={17} aria-hidden />{toast}</div>}</div>
     </div>
   );
 }
 
 type Summary = ReturnType<typeof summarize>;
-function Dashboard({ stats, bookings, expenses, assets, transfers, monthly, onOpen }: { stats: Summary; bookings: Booking[]; expenses: Expense[]; assets: Asset[]; transfers: Transfer[]; monthly: ReturnType<typeof monthlySeries>; onOpen: (key: ModuleKey) => void }) {
+function Dashboard({ stats, bookings, expenses, assets, transfers, monthly, onOpen, onAddBooking, onOpenBooking }: { stats: Summary; bookings: Booking[]; expenses: Expense[]; assets: Asset[]; transfers: Transfer[]; monthly: ReturnType<typeof monthlySeries>; onOpen: (key: ModuleKey) => void; onAddBooking: () => void; onOpenBooking: (id: string) => void }) {
+  const [now] = useState(() => Date.now());
   const today = localDateKey(new Date());
   const upcoming = [...bookings]
-    .filter((item) => item.status !== "Cancelled" && item.event_date >= today && !(item.status === "Pending" && item.hold_expires_at && new Date(item.hold_expires_at).getTime() <= Date.now()))
+    .filter((item) => item.status !== "Cancelled" && item.event_date >= today && !(item.status === "Pending" && item.hold_expires_at && new Date(item.hold_expires_at).getTime() <= now))
     .sort((a, b) => a.event_date.localeCompare(b.event_date))
     .slice(0, 2);
   const activeBookings = bookings.filter((item) => item.status !== "Cancelled").length;
@@ -322,9 +355,9 @@ function Dashboard({ stats, bookings, expenses, assets, transfers, monthly, onOp
   // Finebank's demo card, goals, and bills map to Alhuda's real balance and booking data.
   const recentActivity = [
     ...bookings.map((item) => ({ id: `booking-${item.id}`, title: item.client_name, detail: item.booking_items || "حجز", date: item.created_at.slice(0, 10), amount: bookingCollected(item), module: "bookings" as const, kind: "income" as const, icon: CalendarDays })),
-    ...expenses.map((item) => ({ id: `expense-${item.id}`, title: item.description, detail: item.expense_type.split("/").pop()?.trim() || "مصروف", date: item.expense_date, amount: number(item.amount), module: "expenses" as const, kind: "expense" as const, icon: CircleDollarSign })),
+    ...expenses.map((item) => ({ id: `expense-${item.id}`, title: item.description, detail: displayLabel(item.expense_type), date: item.expense_date, amount: number(item.amount), module: "expenses" as const, kind: "expense" as const, icon: CircleDollarSign })),
     ...assets.map((item) => ({ id: `asset-${item.id}`, title: item.name, detail: "شراء أصل", date: item.purchase_date, amount: assetCost(item), module: "assets" as const, kind: "expense" as const, icon: Boxes })),
-    ...transfers.map((item) => ({ id: `transfer-${item.id}`, title: transferLabel(item.transfer_type), detail: "تحويل مالي", date: item.transfer_date, amount: number(item.amount), module: "transfers" as const, kind: "transfer" as const, icon: ArrowRightLeft })),
+    ...transfers.map((item) => ({ id: `transfer-${item.id}`, title: displayLabel(item.transfer_type), detail: "تحويل مالي", date: item.transfer_date, amount: number(item.amount), module: "transfers" as const, kind: "transfer" as const, icon: ArrowRightLeft })),
   ].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 5);
 
   const expenseBreakdown = [
@@ -332,17 +365,18 @@ function Dashboard({ stats, bookings, expenses, assets, transfers, monthly, onOp
     ...Object.entries(expenses.reduce<Record<string, number>>((totals, item) => {
       totals[item.expense_type] = (totals[item.expense_type] || 0) + number(item.amount);
       return totals;
-    }, {})).map(([label, amount]) => ({ label: label.split("/").pop()?.trim() || label, amount })),
+    }, {})).map(([label, amount]) => ({ label: displayLabel(label), amount })),
   ].filter((item) => item.amount > 0).sort((a, b) => b.amount - a.amount).slice(0, 6);
 
-  const cardClass = "min-w-0 rounded-lg bg-white p-5 shadow-[0_20px_25px_rgba(76,103,100,0.10)]";
-  const headingClass = "text-[15px] font-semibold text-dashboard-ink";
+  const cardClass = "min-w-0 rounded-xl border border-dashboard-line bg-white p-5";
+  const headingClass = "text-base font-bold text-dashboard-ink";
   const mutedClass = "text-xs text-dashboard-muted";
 
   return <div className="dashboard-layout" dir="rtl">
+    <div className="welcome-row"><div><h1>نظرة عامة</h1><p className="muted">ملخص السيولة والحجوزات وأداء النشاط.</p></div><button className="primary-button" onClick={onAddBooking}><Plus size={18} aria-hidden />إضافة حجز</button></div>
     <section className="grid grid-cols-1 gap-5 lg:grid-cols-2 xl:grid-cols-3">
       <article className={`${cardClass} min-h-[228px]`}>
-        <div className="mb-5 flex items-center justify-between gap-4"><div><h2 className={headingClass}>إجمالي السيولة</h2><p className={`${mutedClass} mt-1`}>Total balance</p></div><button className="flex items-center gap-1 rounded-md px-3 py-2 text-xs font-medium text-dashboard-accent transition hover:bg-dashboard-soft" onClick={() => onOpen("settings")}><SlidersHorizontal size={14} />تعديل الرصيد</button></div>
+        <div className="mb-5 flex items-center justify-between gap-4"><div><h2 className={headingClass}>إجمالي السيولة</h2></div><button className="flex items-center gap-1 rounded-md px-3 py-2 text-xs font-medium text-dashboard-accent transition hover:bg-dashboard-soft" onClick={() => onOpen("settings")}><SlidersHorizontal size={14} />تعديل الرصيد</button></div>
         <strong className="block text-[30px] font-bold tracking-tight text-dashboard-ink">{currency(stats.liquidity)}</strong>
         <div className="mt-6 grid grid-cols-2 gap-3">
           <div className="rounded-lg bg-dashboard-soft p-3"><div className="mb-2 flex items-center gap-2 text-xs text-dashboard-muted"><Wallet size={15} /> كاش</div><strong className="text-sm font-semibold text-dashboard-ink">{currency(stats.cash)}</strong></div>
@@ -351,43 +385,43 @@ function Dashboard({ stats, bookings, expenses, assets, transfers, monthly, onOp
       </article>
 
       <article className={`${cardClass} min-h-[228px]`}>
-        <div className="mb-5 flex items-center justify-between"><div><h2 className={headingClass}>حالة الحجوزات</h2><p className={`${mutedClass} mt-1`}>Booking progress</p></div><button aria-label="فتح الحجوزات" className="grid size-9 place-items-center rounded-md bg-dashboard-soft text-dashboard-accent transition hover:bg-dashboard-accent/15" onClick={() => onOpen("bookings")}><CalendarDays size={17} /></button></div>
+        <div className="mb-5 flex items-center justify-between"><div><h2 className={headingClass}>حالة الحجوزات</h2></div><button aria-label="فتح الحجوزات" className="grid size-9 place-items-center rounded-md bg-dashboard-soft text-dashboard-accent transition hover:bg-dashboard-accent/15" onClick={() => onOpen("bookings")}><CalendarDays size={17} /></button></div>
         <div className="flex items-center justify-between gap-5">
           <div><p className={mutedClass}>حجوزات مؤكدة</p><strong className="mt-1 block text-3xl font-bold text-dashboard-ink">{stats.confirmedCount}<span className="mr-2 text-sm font-normal text-dashboard-muted">/ {activeBookings}</span></strong><p className="mt-3 text-sm font-medium text-dashboard-ink">{currency(stats.remaining)} <span className="text-xs font-normal text-dashboard-muted">متبقي للتحصيل</span></p></div>
-          <div className="grid size-24 shrink-0 place-items-center rounded-full p-2" style={{ background: `conic-gradient(#299d91 ${bookingProgress}%, #e8e8e8 ${bookingProgress}% 100%)` }}><div className="grid size-full place-items-center rounded-full bg-white"><strong className="text-lg font-semibold text-dashboard-accent">{bookingProgress}%</strong></div></div>
+          <div className="grid size-24 shrink-0 place-items-center rounded-full p-2" style={{ background: `conic-gradient(var(--teal) ${bookingProgress}%, #e8e8e8 ${bookingProgress}% 100%)` }}><div className="grid size-full place-items-center rounded-full bg-white"><strong className="text-lg font-semibold text-dashboard-accent">{bookingProgress}%</strong></div></div>
         </div>
         <p className="mt-4 border-t border-dashboard-line pt-3 text-xs text-dashboard-muted">{currency(stats.revenue)} إيرادات محصلة · {stats.bookingCount} حجز إجمالاً</p>
       </article>
 
       <article className={`${cardClass} min-h-[228px]`}>
-        <div className="mb-4 flex items-center justify-between"><div><h2 className={headingClass}>الحجوزات القادمة</h2><p className={`${mutedClass} mt-1`}>Upcoming bookings</p></div><button className="text-xs font-medium text-dashboard-muted transition hover:text-dashboard-accent" onClick={() => onOpen("bookings")}>عرض الكل <ArrowLeft className="mr-1 inline" size={14} /></button></div>
-        {upcoming.length ? <div className="divide-y divide-dashboard-line">{upcoming.map((booking) => <button key={booking.id} className="flex w-full items-center gap-3 py-3 text-right transition hover:bg-dashboard-soft/70" onClick={() => onOpen("bookings")}>
-          <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-dashboard-soft text-center text-[10px] font-semibold leading-tight text-dashboard-accent">{new Intl.DateTimeFormat("ar-LY", { day: "numeric", month: "short" }).format(new Date(`${booking.event_date}T12:00:00`))}</span>
+        <div className="mb-4 flex items-center justify-between"><div><h2 className={headingClass}>الحجوزات القادمة</h2></div><button className="text-xs font-medium text-dashboard-muted transition hover:text-dashboard-accent" onClick={() => onOpen("bookings")}>عرض الكل <ArrowLeft className="mr-1 inline" size={14} /></button></div>
+        {upcoming.length ? <div className="divide-y divide-dashboard-line">{upcoming.map((booking) => <button key={booking.id} className="flex w-full items-center gap-3 py-3 text-right transition hover:bg-dashboard-soft/70" onClick={() => onOpenBooking(booking.id)}>
+          <span className="grid size-11 shrink-0 place-items-center rounded-lg bg-dashboard-soft text-center text-xs font-semibold leading-tight text-dashboard-accent">{new Intl.DateTimeFormat("ar-LY", { day: "numeric", month: "short" }).format(new Date(`${booking.event_date}T12:00:00`))}</span>
           <span className="min-w-0 flex-1"><strong className="block truncate text-sm font-semibold text-dashboard-ink">{booking.client_name}</strong><small className="mt-1 block truncate text-xs text-dashboard-muted">{booking.booking_items || "حجز جديد"} · {formatDate(booking.event_date)}</small></span>
           <span className="shrink-0 text-xs font-semibold text-dashboard-ink">{currency(number(booking.booking_value))}</span>
-        </button>)}</div> : <div className="grid min-h-28 place-items-center text-center"><div><CalendarDays className="mx-auto mb-2 text-dashboard-muted" size={20} /><p className="text-sm font-medium text-dashboard-ink">لا توجد حجوزات قادمة</p><button className="mt-1 text-xs font-medium text-dashboard-accent" onClick={() => onOpen("bookings")}>أضف حجزاً جديداً</button></div></div>}
+        </button>)}</div> : <div className="grid min-h-28 place-items-center text-center"><div><CalendarDays className="mx-auto mb-2 text-dashboard-muted" size={20} /><p className="text-sm font-medium text-dashboard-ink">لا توجد حجوزات قادمة</p><button className="mt-1 text-xs font-medium text-dashboard-accent" onClick={onAddBooking}>أضف حجزاً جديداً</button></div></div>}
       </article>
     </section>
 
     <section className="mt-5 grid grid-cols-1 gap-5 xl:grid-cols-[minmax(300px,352px)_minmax(0,1fr)]">
       <article className={cardClass}>
-        <div className="mb-3 flex items-center justify-between"><div><h2 className={headingClass}>أحدث الحركات</h2><p className={`${mutedClass} mt-1`}>Recent transactions</p></div><button className="text-xs font-medium text-dashboard-muted transition hover:text-dashboard-accent" onClick={() => onOpen("reports")}>عرض الكل <ArrowLeft className="mr-1 inline" size={14} /></button></div>
-        {recentActivity.length ? <div className="divide-y divide-dashboard-line">{recentActivity.map((item) => { const Icon = item.icon; const amountClass = item.kind === "income" ? "text-dashboard-success" : item.kind === "expense" ? "text-dashboard-danger" : "text-dashboard-ink"; const sign = item.kind === "income" ? "+" : item.kind === "expense" ? "−" : ""; return <button key={item.id} className="flex w-full items-center gap-3 py-4 text-right transition hover:bg-dashboard-soft/60" onClick={() => onOpen(item.module)}>
+        <div className="mb-3 flex items-center justify-between"><div><h2 className={headingClass}>أحدث الحركات</h2></div><button className="text-xs font-medium text-dashboard-muted transition hover:text-dashboard-accent" onClick={() => onOpen("reports")}>عرض الكل <ArrowLeft className="mr-1 inline" size={14} /></button></div>
+        {recentActivity.length ? <div className="divide-y divide-dashboard-line">{recentActivity.map((item) => { const Icon = item.icon; const amountClass = item.kind === "income" ? "text-dashboard-success" : item.kind === "expense" ? "text-dashboard-danger" : "text-dashboard-ink"; const signed = item.kind === "expense" ? -item.amount : item.amount; return <button key={item.id} className="flex w-full items-center gap-3 py-4 text-right transition hover:bg-dashboard-soft/60" onClick={() => onOpen(item.module)}>
           <span className={`grid size-10 shrink-0 place-items-center rounded-lg ${item.kind === "income" ? "bg-dashboard-accent/10 text-dashboard-accent" : item.kind === "expense" ? "bg-dashboard-soft text-dashboard-muted" : "bg-dashboard-soft text-dashboard-accent"}`}><Icon size={18} /></span>
           <span className="min-w-0 flex-1"><strong className="block truncate text-sm font-semibold text-dashboard-ink">{item.title}</strong><small className="mt-1 block truncate text-xs text-dashboard-muted">{item.detail} · {formatDate(item.date)}</small></span>
-          <strong className={`shrink-0 text-xs font-semibold ${amountClass}`}>{sign}{currency(item.amount)}</strong>
+          <strong className={`shrink-0 text-xs font-semibold ${amountClass}`}>{item.kind === "transfer" ? currency(item.amount) : signedCurrency(signed)}</strong>
         </button>; })}</div> : <div className="grid min-h-60 place-items-center text-center"><div><Activity className="mx-auto mb-2 text-dashboard-muted" size={22} /><p className="text-sm font-medium text-dashboard-ink">لا توجد حركات مسجلة</p><p className="mt-1 text-xs text-dashboard-muted">ستظهر الحجوزات والمصاريف هنا.</p></div></div>}
       </article>
 
       <div className="grid min-w-0 gap-5">
         <article className={cardClass}>
           <div className="mb-3 flex items-center justify-between gap-3"><div><h2 className={headingClass}>أداء النشاط</h2><p className={`${mutedClass} mt-1`}>الإيرادات والمصاريف · آخر 12 شهراً</p></div><button className="shrink-0 text-xs font-medium text-dashboard-accent transition hover:underline" onClick={() => onOpen("reports")}>التقارير <ArrowLeft className="mr-1 inline" size={14} /></button></div>
-          <div className="mb-3 flex items-center gap-5 text-xs text-dashboard-muted"><span className="flex items-center gap-2"><i className="size-2 rounded-sm bg-dashboard-accent" /> الإيرادات</span><span className="flex items-center gap-2"><i className="size-2 rounded-sm bg-dashboard-gray" /> المصاريف</span></div>
-          <div className="h-[245px] w-full" dir="ltr"><ResponsiveContainer width="100%" height="100%"><BarChart data={monthly} margin={{ top: 12, right: 0, left: 0, bottom: 0 }} barGap={5}><CartesianGrid stroke="#e8e8e8" vertical={false} /><XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "#878787", fontSize: 11 }} /><YAxis orientation="right" axisLine={false} tickLine={false} tick={{ fill: "#9f9f9f", fontSize: 10 }} tickFormatter={currencyTick} width={40} /><Tooltip formatter={(value) => currency(Number(value))} contentStyle={{ border: "1px solid #e8e8e8", borderRadius: 8, fontSize: 12 }} /><Bar dataKey="revenue" name="الإيرادات" fill="#299d91" radius={[4, 4, 0, 0]} /><Bar dataKey="expenses" name="المصاريف" fill="#d1d1d1" radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer></div>
+          <div className="mb-3 flex items-center gap-5 text-xs text-dashboard-muted"><span className="flex items-center gap-2"><i className="size-2 rounded-sm bg-dashboard-accent" /> الإيرادات</span><span className="flex items-center gap-2"><i className="size-2 rounded-sm bg-dashboard-expense" /> المصاريف</span></div>
+          <div className="h-[245px] w-full" dir="ltr"><ResponsiveContainer width="100%" height="100%"><BarChart data={monthly} margin={{ top: 12, right: 0, left: 0, bottom: 0 }} barGap={5}><CartesianGrid stroke="#e8e8e8" vertical={false} /><XAxis reversed dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "var(--muted)", fontSize: 12 }} /><YAxis orientation="right" axisLine={false} tickLine={false} tick={{ fill: "var(--muted)", fontSize: 12 }} tickFormatter={currencyTick} width={40} /><Tooltip formatter={(value) => currency(Number(value))} contentStyle={{ border: "1px solid #e8e8e8", borderRadius: 8, fontSize: 12 }} /><Bar dataKey="revenue" name="الإيرادات" fill="var(--teal)" radius={[4, 4, 0, 0]} /><Bar dataKey="expenses" name="المصاريف" fill="var(--expense)" radius={[4, 4, 0, 0]} /></BarChart></ResponsiveContainer></div>
         </article>
 
         <article className={cardClass}>
-          <div className="mb-4 flex items-center justify-between"><div><h2 className={headingClass}>توزيع المصاريف</h2><p className={`${mutedClass} mt-1`}>Expense breakdown</p></div><button className="text-xs font-medium text-dashboard-accent transition hover:underline" onClick={() => onOpen("expenses")}>كل المصاريف <ArrowLeft className="mr-1 inline" size={14} /></button></div>
+          <div className="mb-4 flex items-center justify-between"><div><h2 className={headingClass}>توزيع المصاريف</h2></div><button className="text-xs font-medium text-dashboard-accent transition hover:underline" onClick={() => onOpen("expenses")}>كل المصاريف <ArrowLeft className="mr-1 inline" size={14} /></button></div>
           {expenseBreakdown.length ? <div className="grid grid-cols-1 gap-x-5 sm:grid-cols-2 lg:grid-cols-3">{expenseBreakdown.map((item) => { const percent = stats.totalExpenses ? Math.round(item.amount / stats.totalExpenses * 100) : 0; return <div key={item.label} className="flex items-center gap-3 border-t border-dashboard-line py-4 first:border-0">
             <span className="grid size-10 shrink-0 place-items-center rounded-lg bg-dashboard-soft text-dashboard-muted"><CircleDollarSign size={18} /></span><div className="min-w-0 flex-1"><strong className="block truncate text-sm font-medium text-dashboard-ink">{item.label}</strong><div className="mt-1 flex items-center justify-between gap-2"><span className="text-xs text-dashboard-muted">{percent}% من الإجمالي</span><strong className="text-sm font-semibold text-dashboard-ink">{currency(item.amount)}</strong></div></div>
           </div>; })}</div> : <div className="grid min-h-28 place-items-center text-center"><p className="text-sm text-dashboard-muted">ستظهر فئات المصاريف بعد تسجيلها.</p></div>}
@@ -401,18 +435,6 @@ function localDateKey(date: Date) {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-function transferLabel(value: Transfer["transfer_type"]) {
-  const labels: Record<Transfer["transfer_type"], string> = {
-    "Cash to Bank": "إيداع كاش في المصرف",
-    "Bank to Cash": "سحب من المصرف للكاش",
-    "Owner Withdrawal (Cash)": "سحب من المالك · كاش",
-    "Capital Injection (Cash)": "إضافة رأس مال · كاش",
-    "Owner Withdrawal (Bank)": "سحب من المالك · مصرف",
-    "Capital Injection (Bank)": "إضافة رأس مال · مصرف",
-  };
-  return labels[value];
-}
-
 function Reports({ monthly, bookings, expenses }: { monthly: ReturnType<typeof monthlySeries>; bookings: Booking[]; expenses: Expense[] }) {
   const [period, setPeriod] = useState("12");
   const data = monthly.slice(-Number(period));
@@ -420,10 +442,10 @@ function Reports({ monthly, bookings, expenses }: { monthly: ReturnType<typeof m
   const periodRevenue = data.reduce((sum, row) => sum + row.revenue, 0);
   const periodProfit = data.reduce((sum, row) => sum + row.profit, 0);
   return <>
-    <div className="welcome-row report-heading"><div><p className="eyebrow">تحليل مالي</p><h1>التقارير الشهرية</h1><p className="muted">الإيرادات حسب موعد المناسبة، والمصاريف حسب تاريخ تسجيلها.</p></div><select className="period-select" value={period} onChange={(e) => setPeriod(e.target.value)}><option value="6">آخر 6 أشهر</option><option value="12">آخر 12 شهراً</option></select></div>
+    <div className="welcome-row report-heading"><div><p className="eyebrow">تحليل مالي</p><h1>التقارير الشهرية</h1><p className="muted">الإيرادات حسب موعد المناسبة، والمصاريف حسب تاريخ تسجيلها.</p></div><select className="period-select" aria-label="فترة التقرير" value={period} onChange={(e) => setPeriod(e.target.value)}><option value="6">آخر 6 أشهر</option><option value="12">آخر 12 شهراً</option></select></div>
     <div className="summary-grid report-metrics"><Metric title="إيرادات الفترة" value={currency(periodRevenue)} icon={TrendingUp} tone="mint" /><Metric title="مصاريف الفترة" value={currency(data.reduce((s, r) => s + r.expenses, 0))} icon={ArrowDownLeft} tone="amber" /><Metric title="صافي الربح" value={currency(periodProfit)} icon={Activity} tone="blue" /><Metric title="هامش الربح" value={`${periodRevenue ? (periodProfit / periodRevenue * 100).toFixed(1) : "0.0"}%`} icon={FileChartColumnIncreasing} tone="rose" /></div>
-    <article className="panel report-chart"><div className="panel-head"><div><h2>الإيرادات والمصاريف</h2><small>Monthly revenue and expenses · LYD</small></div><span className="report-info">{bookings.length} حجز · {expenses.length} مصروف</span></div><div className="chart-area tall"><ResponsiveContainer width="100%" height="100%"><BarChart data={data} margin={{ top: 10, right: 0, left: 0, bottom: 0 }} barGap={5}><CartesianGrid stroke="#edf0ee" vertical={false} /><XAxis dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "#929a96", fontSize: 11 }} /><YAxis orientation="right" axisLine={false} tickLine={false} tick={{ fill: "#929a96", fontSize: 10 }} tickFormatter={currencyTick} width={36} /><Tooltip formatter={(value) => currency(Number(value))} contentStyle={{ border: "1px solid #e8ece9", borderRadius: 12, fontSize: 12 }} /><Bar dataKey="revenue" name="الإيرادات" fill="#267d72" radius={[5, 5, 0, 0]} /><Bar dataKey="expenses" name="المصاريف" fill="#edaa72" radius={[5, 5, 0, 0]} /></BarChart></ResponsiveContainer></div></article>
-    <article className="panel table-panel report-table"><div className="panel-head"><div><h2>تفاصيل الشهور</h2><small>Monthly breakdown</small></div><button className="icon-button" title="تنزيل CSV" onClick={() => downloadCsv(rows)}><Download size={16} /></button></div><div className="table-scroll"><table><thead><tr><th>الشهر</th><th>الإيرادات</th><th>المصاريف</th><th>صافي الربح</th><th>الهامش</th></tr></thead><tbody>{rows.map((row) => <tr key={row.fullMonth}><td>{new Date(`${row.fullMonth}-01T12:00:00`).toLocaleDateString("ar-LY", { month: "long", year: "numeric" })}</td><td>{currency(row.revenue)}</td><td>{currency(row.expenses)}</td><td className={row.profit < 0 ? "negative" : "strong-cell"}>{currency(row.profit)}</td><td>{row.revenue ? `${(row.profit / row.revenue * 100).toFixed(1)}%` : "—"}</td></tr>)}</tbody></table></div></article>
+    <article className="panel report-chart"><div className="panel-head"><div><h2>الإيرادات والمصاريف</h2><small>بالدينار الليبي</small></div><span className="report-info">{bookings.length} حجز · {expenses.length} مصروف</span></div><div className="chart-legend"><span><i className="legend-revenue" />الإيرادات</span><span><i className="legend-expense" />المصاريف</span></div><div className="chart-area tall"><ResponsiveContainer width="100%" height="100%"><BarChart data={data} margin={{ top: 10, right: 0, left: 0, bottom: 0 }} barGap={5}><CartesianGrid stroke="#edf0ee" vertical={false} /><XAxis reversed dataKey="month" axisLine={false} tickLine={false} tick={{ fill: "var(--muted)", fontSize: 12 }} /><YAxis orientation="right" axisLine={false} tickLine={false} tick={{ fill: "var(--muted)", fontSize: 12 }} tickFormatter={currencyTick} width={36} /><Tooltip formatter={(value) => currency(Number(value))} contentStyle={{ border: "1px solid #e8ece9", borderRadius: 12, fontSize: 12 }} /><Bar dataKey="revenue" name="الإيرادات" fill="var(--teal)" radius={[5, 5, 0, 0]} /><Bar dataKey="expenses" name="المصاريف" fill="var(--expense)" radius={[5, 5, 0, 0]} /></BarChart></ResponsiveContainer></div></article>
+    <article className="panel table-panel report-table"><div className="panel-head"><div><h2>تفاصيل الشهور</h2></div><button className="secondary-button" onClick={() => downloadCsv(rows)}><Download size={16} aria-hidden />تنزيل CSV</button></div><div className="table-scroll"><table><thead><tr><th>الشهر</th><th>الإيرادات</th><th>المصاريف</th><th>صافي الربح</th><th>الهامش</th></tr></thead><tbody>{rows.map((row) => <tr key={row.fullMonth}><td>{new Date(`${row.fullMonth}-01T12:00:00`).toLocaleDateString("ar-LY", { month: "long", year: "numeric" })}</td><td>{currency(row.revenue)}</td><td>{currency(row.expenses)}</td><td className={row.profit < 0 ? "negative" : "strong-cell"}>{currency(row.profit)}</td><td>{row.revenue ? `${(row.profit / row.revenue * 100).toFixed(1)}%` : "—"}</td></tr>)}</tbody></table></div></article>
   </>;
 }
 
@@ -436,15 +458,14 @@ function RecordsPage({ module, rows, query, setQuery, filter, setFilter, onAdd, 
   filter: string; setFilter: (value: string) => void; onAdd: () => void; onEdit: (row: RecordRow) => void; onDelete: (id: string) => void; onDetails: (row: RecordRow) => void;
 }) {
   const title: Record<string, string> = { bookings: "سجل الحجوزات", expenses: "سجل المصاريف", assets: "الأصول والمعدات", transfers: "سجل التحويلات" };
-  const english: Record<string, string> = { bookings: "Bookings ledger", expenses: "Expense ledger", assets: "Assets register", transfers: "Transfers ledger" };
   const descriptions: Record<string, string> = { bookings: "تابع تفاصيل العملاء والمواعيد والدفعات والتكاليف.", expenses: "سجّل المصاريف العامة غير المرتبطة بتكلفة حجز.", assets: "تابع مشتريات النشاط والإيرادات الناتجة عن تأجيرها.", transfers: "سجّل حركة السيولة بين الصندوق والمصرف والسحوبات." };
   const statuses = module === "bookings" ? ["All", "Pending", "Confirmed", "Completed", "Cancelled"] : module === "assets" ? ["All", "Available", "Rented", "Maintenance", "Damaged", "Retired"] : [];
   const columns = columnsFor(module);
   const { visible, page, pageCount, setPage } = usePager(rows);
   return <>
-    <div className="welcome-row records-heading"><div><p className="eyebrow">{english[module]}</p><h1>{title[module]}</h1><p className="muted">{descriptions[module]}</p></div><button className="primary-button" onClick={onAdd}><Plus size={18} /> {module === "bookings" ? "إضافة حجز" : module === "expenses" ? "تسجيل مصروف" : module === "assets" ? "إضافة أصل" : "تسجيل تحويل"}</button></div>
-    <section className="panel records-panel"><div className="records-toolbar"><div className="search-box"><Search size={17} /><input value={query} onChange={(e) => { setQuery(e.target.value); setPage(0); }} placeholder="ابحث في السجلات…" /></div><div className="toolbar-right">{statuses.length > 0 && <select value={filter} onChange={(e) => { setFilter(e.target.value); setPage(0); }} aria-label="تصفية حسب الحالة">{statuses.map((value) => <option key={value} value={value}>{value === "All" ? "كل الحالات" : value}</option>)}</select>}<span className="rows-count">{rows.length} سجل</span></div></div>
-      {rows.length ? <div className="table-scroll"><table className="records-table"><thead><tr>{columns.map((column) => <th key={column.key}>{column.label}</th>)}<th>إجراءات</th></tr></thead><tbody>{visible.map((row) => <tr key={row.id}>{columns.map((column) => <td key={column.key}>{renderCell(row, column.key)}</td>)}<td><div className="row-actions">{module === "bookings" && <button onClick={() => onDetails(row)} title="التفاصيل"><Eye size={15} /></button>}<button onClick={() => onEdit(row)} title="تعديل"><SlidersHorizontal size={15} /></button><button onClick={() => onDelete(row.id)} title="حذف" className="delete-action"><X size={15} /></button></div></td></tr>)}</tbody></table></div> : <EmptyState title={query ? "لا توجد نتائج مطابقة" : "لا توجد سجلات بعد"} text={query ? "جرّب كلمة بحث أخرى." : "ابدأ بإضافة أول سجل إلى هذا القسم."} onClick={onAdd} button={module === "bookings" ? "إضافة حجز" : "إضافة سجل"} />}
+    <div className="welcome-row records-heading"><div><h1>{title[module]}</h1><p className="muted">{descriptions[module]}</p></div><button className="primary-button" onClick={onAdd}><Plus size={18} /> {module === "bookings" ? "إضافة حجز" : module === "expenses" ? "تسجيل مصروف" : module === "assets" ? "إضافة أصل" : "تسجيل تحويل"}</button></div>
+    <section className="panel records-panel"><div className="records-toolbar"><div className="search-box"><Search size={17} /><input value={query} onChange={(e) => { setQuery(e.target.value); setPage(0); }} aria-label="ابحث في السجلات" placeholder="ابحث في السجلات…" /></div><div className="toolbar-right">{statuses.length > 0 && <select value={filter} onChange={(e) => { setFilter(e.target.value); setPage(0); }} aria-label="تصفية حسب الحالة">{statuses.map((value) => <option key={value} value={value}>{value === "All" ? "كل الحالات" : displayLabel(value)}</option>)}</select>}<span className="rows-count">{rows.length} سجل</span></div></div>
+      {rows.length ? <div className="table-scroll"><table className="records-table card-table"><thead><tr>{columns.map((column) => <th key={column.key}>{column.label}</th>)}<th>إجراءات</th></tr></thead><tbody>{visible.map((row) => <tr key={row.id}>{columns.map((column) => <td key={column.key} data-label={column.label}>{renderCell(row, column.key)}</td>)}<td><div className="row-actions">{module === "bookings" && <button onClick={() => onDetails(row)} title="التفاصيل" aria-label="التفاصيل"><Eye size={17} /></button>}<button onClick={() => onEdit(row)} title="تعديل" aria-label="تعديل"><Pencil size={17} /></button><button onClick={() => onDelete(row.id)} title="حذف" aria-label="حذف" className="delete-action"><Trash2 size={17} /></button></div></td></tr>)}</tbody></table></div> : <EmptyState title={query || filter !== "All" ? "لا توجد نتائج مطابقة" : "لا توجد سجلات بعد"} text={query || filter !== "All" ? "جرّب كلمة بحث أخرى أو غيّر الحالة المحددة." : "ابدأ بإضافة أول سجل إلى هذا القسم."} onClick={onAdd} button={module === "bookings" ? "إضافة حجز" : "إضافة سجل"} />}
       <Pager page={page} pageCount={pageCount} onPage={setPage} />
       <div className="table-footer"><span>تعرض البيانات المحفوظة في مساحة عملك فقط.</span><span>{visible.length} من {rows.length} سجل</span></div>
     </section>
@@ -471,26 +492,25 @@ function renderCell(row: RecordRow, key: string) {
   if (key === "remaining") return currency(Math.max(0, number((row as Booking).booking_value) - bookingCollected(row as Booking)));
   if (key === "total_cost") return currency(assetCost(row as Asset));
   if (key === "client_name" || key === "name") return <b>{String(record[key] || "—")}</b>;
-  if (key === "venue") return <span>{String(record[key] || "—")}</span>;
-  return <span>{String(record[key] || "—")}</span>;
+  if (key === "venue" || key === "description" || key === "notes") return <span>{String(record[key] || "—")}</span>;
+  return <span>{displayLabel(String(record[key] || "—"))}</span>;
 }
 
 function StatusBadge({ value }: { value: string }) {
   const normalized = value.toLowerCase();
   const className = normalized === "completed" || normalized === "available" ? "complete" : normalized === "confirmed" || normalized === "rented" ? "confirmed" : normalized === "cancelled" || normalized === "expired" || normalized === "damaged" || normalized === "retired" ? "cancelled" : normalized === "maintenance" ? "pending" : "pending";
-  const translated: Record<string, string> = { Pending: "مبدئي", Confirmed: "مؤكد", Completed: "مكتمل", Cancelled: "ملغي", Expired: "انتهى مؤقتاً", Available: "متاح", Rented: "مؤجر", Maintenance: "صيانة", Damaged: "تالف", Retired: "مستبعد" };
-  return <span className={`status-badge ${className}`}><i />{translated[value] || value}</span>;
+  return <span className={`status-badge ${className}`}><i />{statusLabels[value] || value}</span>;
 }
 
 function SettingsPage({ settings, categories, onSave, onAddCategory, onDeleteCategory, saving }: { settings: Settings | null; categories: CustomCategory[]; onSave: (event: FormEvent<HTMLFormElement>) => void; onAddCategory: (group: CustomCategory["group_key"], name: string) => Promise<void>; onDeleteCategory: (id: string) => Promise<void>; saving: boolean }) {
   return <>
-    <div className="welcome-row"><div><p className="eyebrow">Workspace configuration</p><h1>إعدادات النشاط</h1><p className="muted">أدخل أرصدة الكاش والمصرف كما كانت عند بدء استخدام النظام.</p></div></div>
-    <section className="panel settings-panel"><div className="settings-icon"><BriefcaseBusiness size={22} /></div><h2>الأرصدة الافتتاحية</h2><p>تُستخدم مع الحركات المسجّلة لحساب الرصيد الحالي. لا تدخل الأرصدة الافتتاحية ضمن الأرباح.</p><form onSubmit={onSave} className="settings-form"><label>رصيد الكاش الافتتاحي <span>LYD</span><input name="opening_cash" type="number" step="0.01" min="0" defaultValue={settings?.opening_cash ?? 0} required /></label><label>رصيد المصرف الافتتاحي <span>LYD</span><input name="opening_bank" type="number" step="0.01" min="0" defaultValue={settings?.opening_bank ?? 0} required /></label><button className="primary-button" disabled={saving}>{saving ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />} حفظ التغييرات</button></form><div className="settings-note"><Sparkles size={17} /><span>الأصول تُسجّل كمشتريات رأسمالية: تقلّل السيولة ولا تدخل ضمن مصاريف الربح.</span></div></section>
+    <div className="welcome-row"><div><h1>إعدادات النشاط</h1><p className="muted">أدخل أرصدة الكاش والمصرف كما كانت عند بدء استخدام النظام.</p></div></div>
+    <section className="panel settings-panel"><div className="settings-icon"><BriefcaseBusiness size={22} /></div><h2>الأرصدة الافتتاحية</h2><p>تُستخدم مع الحركات المسجّلة لحساب الرصيد الحالي. لا تدخل الأرصدة الافتتاحية ضمن الأرباح.</p><form onSubmit={onSave} className="settings-form"><label>رصيد الكاش الافتتاحي <span>د.ل</span><input name="opening_cash" type="number" step="0.01" min="0" defaultValue={settings?.opening_cash ?? 0} required /></label><label>رصيد المصرف الافتتاحي <span>د.ل</span><input name="opening_bank" type="number" step="0.01" min="0" defaultValue={settings?.opening_bank ?? 0} required /></label><button className="primary-button" disabled={saving}>{saving ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />} حفظ التغييرات</button></form><div className="settings-note"><Sparkles size={17} /><span>الأصول تُسجّل كمشتريات رأسمالية: تقلّل السيولة ولا تدخل ضمن مصاريف الربح.</span></div></section>
     <section className="panel records-panel mt-5"><div className="panel-head mb-4"><div><h2>أنواع القوائم</h2><small>أضف خياراتك الخاصة دون تعديل الكود.</small></div></div><div className="grid gap-5 lg:grid-cols-3"><CategorySettings title="أنواع المصروفات" group="expense_type" rows={categories.filter(c=>c.group_key==="expense_type")} onAdd={onAddCategory} onDelete={onDeleteCategory}/><CategorySettings title="فئات الأصول" group="asset_category" rows={categories.filter(c=>c.group_key==="asset_category")} onAdd={onAddCategory} onDelete={onDeleteCategory}/><CategorySettings title="منصات الإعلانات" group="ad_platform" rows={categories.filter(c=>c.group_key==="ad_platform")} onAdd={onAddCategory} onDelete={onDeleteCategory}/></div></section>
   </>;
 }
 
-function CategorySettings({title,group,rows,onAdd,onDelete}:{title:string;group:CustomCategory["group_key"];rows:CustomCategory[];onAdd:(group:CustomCategory["group_key"],name:string)=>Promise<void>;onDelete:(id:string)=>Promise<void>}){const [name,setName]=useState("");return <div className="rounded-xl border border-dashboard-line bg-white p-4"><h3 className="mb-3 font-semibold">{title}</h3><form className="mb-3 flex gap-2" onSubmit={async event=>{event.preventDefault();await onAdd(group,name);setName("")}}><input className="min-w-0 flex-1" value={name} onChange={event=>setName(event.target.value)} placeholder="أضف نوعاً جديداً"/><button className="primary-button" type="submit"><Plus size={15}/>إضافة</button></form>{rows.length?<ul className="grid gap-2">{rows.map(row=><li key={row.id} className="flex items-center justify-between rounded-md bg-dashboard-soft px-3 py-2 text-sm"><span>{row.name}</span><button className="row-actions" onClick={()=>void onDelete(row.id)} title="حذف النوع"><X size={15}/></button></li>)}</ul>:<p className="muted text-xs">لا توجد أنواع مخصصة بعد.</p>}</div>}
+function CategorySettings({title,group,rows,onAdd,onDelete}:{title:string;group:CustomCategory["group_key"];rows:CustomCategory[];onAdd:(group:CustomCategory["group_key"],name:string)=>Promise<void>;onDelete:(id:string)=>Promise<void>}){const [name,setName]=useState("");return <div className="rounded-xl border border-dashboard-line bg-white p-4"><h3 className="mb-3 font-semibold">{title}</h3><form className="mb-3 flex gap-2" onSubmit={async event=>{event.preventDefault();await onAdd(group,name);setName("")}}><input className="text-field min-w-0 flex-1" value={name} onChange={event=>setName(event.target.value)} aria-label={`نوع جديد في ${title}`} placeholder="أضف نوعاً جديداً"/><button className="primary-button" type="submit"><Plus size={15}/>إضافة</button></form>{rows.length?<ul className="grid gap-2">{rows.map(row=><li key={row.id} className="flex items-center justify-between rounded-md bg-dashboard-soft px-3 py-2 text-sm"><span>{row.name}</span><span className="row-actions"><button className="delete-action" onClick={()=>void onDelete(row.id)} aria-label={`حذف ${row.name}`} title="حذف النوع"><Trash2 size={16}/></button></span></li>)}</ul>:<p className="muted text-xs">لا توجد أنواع مخصصة بعد.</p>}</div>}
 
 function EmptyState({ title, text, onClick, button }: { title: string; text: string; onClick: () => void; button: string }) {
   return <div className="empty-state"><div className="empty-icon"><CalendarDays size={22} /></div><h3>{title}</h3><p>{text}</p><button className="secondary-button" onClick={onClick}><Plus size={16} />{button}</button></div>;
@@ -498,21 +518,21 @@ function EmptyState({ title, text, onClick, button }: { title: string; text: str
 
 function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", bookings: Booking[], campaigns: AdCampaign[], customCategories: CustomCategory[]): FieldSpec[] {
   if (module === "bookings") return [
-    { key: "client_name", label: "اسم الزبون", type: "text", required: true }, { key: "phone", label: "رقم الهاتف", type: "text" },
+    { section: "الزبون والمناسبة", key: "client_name", label: "اسم الزبون", type: "text", required: true }, { key: "phone", label: "رقم الهاتف", type: "text" },
     { key: "venue", label: "مكان المناسبة", type: "text" },
-    { key: "event_date", label: "تاريخ المناسبة", type: "date", required: true }, { key: "booking_value", label: "قيمة الحجز (LYD)", type: "number", required: true, min: 0, step: 0.01 },
-    { key: "deposit_amount", label: "العربون المتفق عليه (LYD)", type: "number", min: 0, step: 0.01 },
+    { key: "event_date", label: "تاريخ المناسبة", type: "date", required: true }, { section: "القيمة والعربون", key: "booking_value", label: "قيمة الحجز (د.ل)", type: "number", required: true, min: 0, step: 0.01 },
+    { key: "deposit_amount", label: "العربون المتفق عليه (د.ل)", type: "number", min: 0, step: 0.01 },
     { key: "deposit_date", label: "تاريخ دفع العربون", type: "date" },
-    { key: "transport_cost", label: "تكلفة التوصيل والنقل (LYD)", type: "number", min: 0, step: 0.01 },
-    { key: "printing_cost", label: "تكلفة الطباعة (LYD)", type: "number", min: 0, step: 0.01 },
-    { key: "additional_cost", label: "تكاليف إضافية (LYD)", type: "number", min: 0, step: 0.01 },
-    { key: "booking_items", label: "تفاصيل الحجز", type: "textarea" },
+    { section: "التكاليف", key: "transport_cost", label: "تكلفة التوصيل والنقل (د.ل)", type: "number", min: 0, step: 0.01 },
+    { key: "printing_cost", label: "تكلفة الطباعة (د.ل)", type: "number", min: 0, step: 0.01 },
+    { key: "additional_cost", label: "تكاليف إضافية (د.ل)", type: "number", min: 0, step: 0.01 },
+    { section: "التفاصيل والحالة", key: "booking_items", label: "تفاصيل الحجز", type: "textarea" },
     { key: "status", label: "حالة الحجز", type: "select", required: true, options: ["Pending", "Confirmed", "Completed", "Cancelled"] },
     { key: "notes", label: "ملاحظات", type: "textarea" },
   ];
   if (module === "expenses") return [
     { key: "expense_date", label: "التاريخ", type: "date", required: true }, { key: "expense_type", label: "نوع المصروف", type: "select", required: true, options: [...expenseTypes, ...customCategories.filter(item=>item.group_key==="expense_type").map(item=>item.name)] },
-    { key: "description", label: "وصف المصروف", type: "text", required: true }, { key: "amount", label: "المبلغ (LYD)", type: "number", required: true, min: 0, step: 0.01 },
+    { key: "description", label: "وصف المصروف", type: "text", required: true }, { key: "amount", label: "المبلغ (د.ل)", type: "number", required: true, min: 0, step: 0.01 },
     { key: "cash_paid", label: "المدفوع نقداً", type: "number", min: 0, step: 0.01 },
     { key: "card_paid", label: "المدفوع بالبطاقة", type: "number", min: 0, step: 0.01 },
     { key: "bank_paid", label: "المدفوع بالتحويل", type: "number", min: 0, step: 0.01 },
@@ -522,18 +542,18 @@ function fieldsFor(module: "bookings" | "expenses" | "assets" | "transfers", boo
   ];
   if (module === "assets") return [
     { key: "name", label: "اسم الأصل", type: "text", required: true }, { key: "category", label: "الفئة", type: "select", required: true, options: [...assetCategories, ...customCategories.filter(item=>item.group_key==="asset_category").map(item=>item.name)] },
-    { key: "quantity", label: "الكمية", type: "number", required: true, min: 1, step: 1 }, { key: "unit_cost", label: "تكلفة الوحدة (LYD)", type: "number", required: true, min: 0, step: 0.01 },
+    { key: "quantity", label: "الكمية", type: "number", required: true, min: 1, step: 1 }, { key: "unit_cost", label: "تكلفة الوحدة (د.ل)", type: "number", required: true, min: 0, step: 0.01 },
     { key: "purchase_date", label: "تاريخ الشراء", type: "date", required: true },
     { key: "cash_paid", label: "المدفوع نقداً", type: "number", min: 0, step: 0.01 },
     { key: "card_paid", label: "المدفوع بالبطاقة", type: "number", min: 0, step: 0.01 },
     { key: "bank_paid", label: "المدفوع بالتحويل", type: "number", min: 0, step: 0.01 },
     { key: "status", label: "الحالة", type: "select", required: true, options: ["Available", "Rented", "Maintenance", "Damaged", "Retired"] },
-    { key: "rental_count", label: "عدد مرات التأجير", type: "number", min: 0, step: 1 }, { key: "total_revenue", label: "إيرادات الأصل (LYD)", type: "number", min: 0, step: 0.01 },
+    { key: "rental_count", label: "عدد مرات التأجير", type: "number", min: 0, step: 1 }, { key: "total_revenue", label: "إيرادات الأصل (د.ل)", type: "number", min: 0, step: 0.01 },
     { key: "notes", label: "ملاحظات", type: "textarea" },
   ];
   return [
     { key: "transfer_date", label: "تاريخ الحركة", type: "date", required: true }, { key: "transfer_type", label: "نوع الحركة", type: "select", required: true, options: transferTypes },
-    { key: "amount", label: "المبلغ (LYD)", type: "number", required: true, min: 0, step: 0.01 }, { key: "notes", label: "ملاحظات", type: "textarea" },
+    { key: "amount", label: "المبلغ (د.ل)", type: "number", required: true, min: 0, step: 0.01 }, { key: "notes", label: "ملاحظات", type: "textarea" },
   ];
 }
 
@@ -595,18 +615,17 @@ function RecordModal({ module, row, bookings, campaigns, customCategories, savin
     setConflictWarning("");
     await onSave(outgoing);
   }
-  return <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}><section className="record-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title" dir="rtl">
-    <div className="modal-head"><div><p className="eyebrow">{row ? "تعديل البيانات" : "سجل جديد"}</p><h2 id="modal-title">{title}</h2></div><button className="icon-button" onClick={onClose} aria-label="إغلاق"><X size={19} /></button></div>
+  return <Dialog title={title} onClose={onClose}>
     <form onSubmit={submit}>
       {module === "bookings" && <div className="mb-4 rounded-lg border border-dashboard-line bg-dashboard-soft/60 p-3">
         <label className="flex items-center gap-2 text-sm font-medium text-dashboard-ink"><input type="checkbox" checked={form.ad_linked === "true"} onChange={(event) => setForm({ ...form, ad_linked: event.target.checked ? "true" : "false", ad_campaign_id: event.target.checked ? form.ad_campaign_id : "" })} />مرتبط بإعلان</label>
-        {form.ad_linked === "true" && <label className="mt-3 grid gap-1 text-xs text-dashboard-muted">الإعلان النشط<select value={form.ad_campaign_id || ""} onChange={(event) => setForm({ ...form, ad_campaign_id: event.target.value })}><option value="">اختر إعلاناً نشطاً</option>{activeCampaigns.map((campaign) => <option key={campaign.id} value={campaign.id}>{campaign.name} · {campaign.platform}</option>)}{chosenCampaign && !activeCampaigns.some((campaign) => campaign.id === chosenCampaign.id) && <option value={chosenCampaign.id}>{chosenCampaign.name} · من حملة قديمة</option>}</select>{!activeCampaigns.length && <small>لا توجد حملات نشطة حالياً.</small>}</label>}
+        {form.ad_linked === "true" && <label className="mt-3 grid gap-1 text-[13px] text-dashboard-muted">الإعلان النشط<select value={form.ad_campaign_id || ""} onChange={(event) => setForm({ ...form, ad_campaign_id: event.target.value })}><option value="">اختر إعلاناً نشطاً</option>{activeCampaigns.map((campaign) => <option key={campaign.id} value={campaign.id}>{campaign.name} · {campaign.platform}</option>)}{chosenCampaign && !activeCampaigns.some((campaign) => campaign.id === chosenCampaign.id) && <option value={chosenCampaign.id}>{chosenCampaign.name} · من حملة قديمة</option>}</select>{!activeCampaigns.length && <small>لا توجد حملات نشطة حالياً.</small>}</label>}
       </div>}
-      <div className="modal-fields">{fields.map((field) => <label key={field.key} className={field.type === "textarea" ? "wide-field" : ""}>{field.label}{field.type === "select" ? <select required={field.required} value={form[field.key] || ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })}><option value="">{field.required ? "اختر من القائمة" : "— اختياري —"}</option>{field.options?.filter((option) => option !== "").map((option) => <option key={option} value={option}>{field.key === "linked_booking_id" || field.key === "ad_campaign_id" ? option.split("::")[1] : option}</option>)}</select> : field.type === "textarea" ? <textarea rows={3} value={form[field.key] || ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })} /> : <input type={field.type} required={field.required} min={field.min} step={field.step} value={form[field.key] ?? ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })} />}</label>)}</div>
-      {conflictWarning && <div className="form-error"><p>{conflictWarning}</p><button type="button" className="primary-button mt-2" onClick={saveDespiteConflict}>حفظ الحجز رغم التعارض</button></div>}
-      {localError && <p className="form-error">{localError}</p>}<div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>إلغاء</button><button className="primary-button" disabled={saving}>{saving ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />}{row ? "حفظ التعديل" : "حفظ السجل"}</button></div>
+      <div className="modal-fields">{fields.map((field) => <Fragment key={field.key}>{field.section && <h3 className="wide-field form-section">{field.section}</h3>}<label className={field.type === "textarea" ? "wide-field" : ""}><span className={field.required ? "required" : ""}>{field.label}</span>{field.type === "select" ? <select required={field.required} value={form[field.key] || ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })}><option value="">{field.required ? "اختر من القائمة" : "— اختياري —"}</option>{field.options?.filter((option) => option !== "").map((option) => <option key={option} value={option}>{field.key === "linked_booking_id" || field.key === "ad_campaign_id" ? option.split("::")[1] : displayLabel(option)}</option>)}</select> : field.type === "textarea" ? <textarea rows={3} value={form[field.key] || ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })} /> : <input type={field.type} required={field.required} min={field.min} step={field.step} value={form[field.key] ?? ""} onChange={(e) => setForm({ ...form, [field.key]: e.target.value })} />}</label></Fragment>)}</div>
+      {conflictWarning && <div className="form-error" role="alert"><p>{conflictWarning}</p><button type="button" className="primary-button mt-2" onClick={saveDespiteConflict}>حفظ الحجز رغم التعارض</button></div>}
+      {localError && <p className="form-error" role="alert">{localError}</p>}<div className="modal-actions"><button type="button" className="secondary-button" onClick={onClose}>إلغاء</button><button className="primary-button" disabled={saving}>{saving ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />}{row ? "حفظ التعديل" : "حفظ السجل"}</button></div>
     </form>
-  </section></div>;
+  </Dialog>;
 }
 
 function downloadCsv(rows: ReturnType<typeof monthlySeries>) {
